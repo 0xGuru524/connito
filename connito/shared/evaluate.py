@@ -3,6 +3,14 @@ from __future__ import annotations
 from contextlib import nullcontext
 
 import torch
+
+# Eval uses a different KV-cache / attention path than training; Dynamo on a
+# compiled model would otherwise hit recompile_limit (see torch._dynamo warnings).
+try:
+    _dynamo_eval_ctx = torch._dynamo.disable
+except AttributeError:  # very old torch
+    def _dynamo_eval_ctx():  # type: ignore[misc]
+        return nullcontext()
 from torch import nn
 from tqdm import tqdm
 
@@ -53,7 +61,7 @@ def evaluate_model(
     aux_loss_sum: float = 0.0
     non_blocking = device.type == "cuda"
     batch_step = -1
-    with torch.inference_mode():
+    with torch.inference_mode(), _dynamo_eval_ctx():
         for batch_step, batch in enumerate(iterable=eval_dataloader):
             device_batch = {}
             for key in batch.keys():

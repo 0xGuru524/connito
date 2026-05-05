@@ -1,3 +1,5 @@
+import json
+import os
 import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -34,6 +36,7 @@ from connito.shared.hf_distribute import (
 )
 from connito.shared.miner_version_gate import relabel_miner_latest_checkpoint_if_out_of_range
 from connito.shared.model import fetch_model_from_chain_validator
+from connito.miner.checkpoint_signals import pre_commit_checkpoint_request_path
 from connito.sn_owner.cycle import PhaseNames
 
 # Short SHA prefix written to the chain. Matches the validator convention so
@@ -71,6 +74,35 @@ class FileNotReadyError(RuntimeError):
     pass
 
 
+def _write_pre_commit_checkpoint_request(config: MinerConfig) -> None:
+    """Signal ``train`` to flush a checkpoint (``pre_commit_checkpoint_blocks_before`` > 0)."""
+    ckpt_dir = config.ckpt.checkpoint_path
+    if ckpt_dir is None:
+        logger.warning("pre_commit checkpoint request skipped — ckpt.checkpoint_path is None")
+        return
+    path = pre_commit_checkpoint_request_path(ckpt_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(int(time.time())), encoding="utf-8")
+    logger.info("pre_commit checkpoint request written", path=str(path))
+
+
+def _miner_io_heartbeat_loop(config: MinerConfig) -> None:
+    interval = float(getattr(config.miner_io, "heartbeat_interval_sec", 0.0) or 0.0)
+    if interval <= 0:
+        return
+    base = Path(config.ckpt.checkpoint_path) if config.ckpt.checkpoint_path else Path(config.run.root_path)
+    base.mkdir(parents=True, exist_ok=True)
+    stamp = base / "miner_io_heartbeat.json"
+    while True:
+        time.sleep(interval)
+        payload = {"ts": time.time(), "pid": os.getpid(), "component": "miner_io"}
+        try:
+            stamp.write_text(json.dumps(payload), encoding="utf-8")
+        except OSError as oe:
+            logger.warning("miner_io heartbeat file write failed", error=str(oe), path=str(stamp))
+        logger.info("miner_io heartbeat", **payload)
+
+
 def _miner_io_cycle_phase_index(phase_name: str) -> int | None:
     """Index into the subnet cycle order (must match ``PhaseManager.init_phases``)."""
     order = (
@@ -100,11 +132,14 @@ def scheduler_service(
     """
     Periodically checks whether to start download/commit phases and enqueues jobs.
 
-    On restart, reads the current phase from the owner API and avoids waiting
-    for the *next* Distribute when this cycle's download already happened
-    (e.g. during Train). If already inside Distribute or MinerCommit1, enqueues
-    immediately with the current ``PhaseResponse`` instead of sleeping until
-    the next occurrence.
+    On restart, reads the current phase from the owner API. If already in
+    Distribute or MinerCommit1, enqueues immediately with the current
+    ``PhaseResponse`` instead of sleeping until the next occurrence.
+
+    If the cycle is already past Distribute (e.g. Train), we still enqueue a
+    DOWNLOAD job so a cold start can pull the validator base model from HF;
+    ``download_worker`` + ``fetch_model_from_chain_validator`` no-op quickly
+    when the local tree is already up to date.
     """
     dist_i = _miner_io_cycle_phase_index(PhaseNames.distribute)
     mc1_i = _miner_io_cycle_phase_index(PhaseNames.miner_commit_1)
@@ -127,14 +162,17 @@ def scheduler_service(
                     download_queue.put(Job(job_type=JobType.DOWNLOAD, phase_response=pr))
                     download_resolved = True
                 elif dist_i < cur:
-                    # Train, commit phases, or later: Distribute for this cycle already
-                    # passed — do not wait for the *next* Distribute (avoids redundant
-                    # resync on miner_io restart mid-cycle).
+                    # Train / commits / merge / validator commits: still run the download
+                    # path so a fresh miner (or empty validator_checkpoint dir) can sync
+                    # without waiting a full cycle for Distribute again. When already
+                    # current, fetch_model_from_chain_validator returns None and the worker
+                    # raises FileNotReadyError (logged, no HF traffic beyond chain read).
                     logger.info(
-                        "miner_io scheduler: past Distribute for this cycle (%s) — skip download this iteration",
-                        pr.phase_name,
+                        "miner_io scheduler: past Distribute for this cycle — enqueue download (bootstrap / resync)",
+                        phase_name=pr.phase_name,
                         block=pr.block,
                     )
+                    download_queue.put(Job(job_type=JobType.DOWNLOAD, phase_response=pr))
                     download_resolved = True
 
             if not download_resolved:
@@ -146,6 +184,8 @@ def scheduler_service(
             # --------- COMMIT SCHEDULING ---------
             pr_c = get_phase_from_api(config)
             cur_c = _miner_io_cycle_phase_index(pr_c.phase_name) if pr_c is not None else None
+            flush_n = int(getattr(config.ckpt, "pre_commit_checkpoint_blocks_before", 0) or 0)
+
             if pr_c is not None and cur_c == mc1_i:
                 logger.info(
                     "miner_io scheduler: already in MinerCommit1 — enqueue commit now",
@@ -154,6 +194,14 @@ def scheduler_service(
                 )
                 commit_queue.put(Job(job_type=JobType.COMMIT, phase_response=pr_c))
             else:
+                if flush_n > 0:
+                    wait_till(
+                        config,
+                        phase_name=PhaseNames.miner_commit_1,
+                        poll_fallback_block=poll_fallback_block,
+                        block_offset=-flush_n,
+                    )
+                    _write_pre_commit_checkpoint_request(config)
                 phase_response = wait_till(
                     config, phase_name=PhaseNames.miner_commit_1, poll_fallback_block=poll_fallback_block
                 )
@@ -169,7 +217,7 @@ def scheduler_service(
                 error=str(e),
                 exc_info=True,
             )
-            time.sleep(30.0)
+            time.sleep(float(getattr(config.miner_io, "scheduler_error_backoff_sec", 30.0) or 30.0))
 
 
 # --- Workers ---
@@ -485,6 +533,10 @@ def run_system(config, wallet, expert_manager, current_model_version: int = 0, c
 
     download_thread.start()
     commit_thread.start()
+
+    hb_interval = float(getattr(config.miner_io, "heartbeat_interval_sec", 0.0) or 0.0)
+    if hb_interval > 0:
+        Thread(target=_miner_io_heartbeat_loop, args=(config,), name="miner_io_heartbeat", daemon=True).start()
 
     try:
         # Scheduler runs in the foreground; blocks until interrupted or it errors.

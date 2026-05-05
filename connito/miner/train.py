@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+from typing import Any
 import gc
 import math
 import os
@@ -23,6 +24,11 @@ from transformers import (
     get_cosine_schedule_with_warmup,
 )
 
+from connito.miner.checkpoint_signals import pre_commit_checkpoint_request_path
+from connito.miner.validator_checkpoint_poll import (
+    invalidate_validator_checkpoint_poll_state,
+    poll_best_checkpoint_if_dirs_changed,
+)
 from connito.miner.submission_precheck import precheck_miner_checkpoint_validator_parity
 from connito.miner.train_helper import free_cuda_models, get_status
 from connito.shared.app_logging import configure_logging, structlog
@@ -104,6 +110,126 @@ def _train_perf_attr(config: MinerConfig, name: str, default):
     if perf is None:
         return default
     return getattr(perf, name, default)
+
+
+def _train_perf_float(config: MinerConfig, name: str, default: float) -> float:
+    perf = getattr(config, "train_perf", None)
+    if perf is None:
+        return default
+    try:
+        return float(getattr(perf, name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _sleep_post_distribute_recovery(config: MinerConfig) -> None:
+    sec = _train_perf_float(config, "post_distribute_recovery_sleep_sec", 15.0)
+    if sec > 0:
+        time.sleep(sec)
+
+
+def save_miner_training_checkpoint(
+    *,
+    reason: str,
+    config: MinerConfig,
+    rank: int,
+    wallet: bittensor.Wallet,
+    model: torch.nn.Module,
+    inner_optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    inner_scaler: torch.amp.GradScaler,
+    train_dataloader: StatefulDataLoader,
+    expert_manager: ExpertManager,
+    loss_batch: torch.Tensor,
+    inner_opt_step: int,
+    current_model_meta: ModelCheckpoint | None,
+    path_suffix: str = "",
+) -> bool:
+    """Persist miner checkpoint + optional parity precheck + top-k cleanup. Returns save success."""
+    logger.info("(4) Saving checkpoint", reason=reason, inner_opt_step=inner_opt_step)
+
+    min_v, max_v = get_allowed_version_range(config)
+    base_ver = current_model_meta.global_ver if current_model_meta else None
+    current_ver = clamp_global_ver_for_commit(base_ver, min_v, max_v)
+
+    ckpt_path = os.path.join(
+        config.ckpt.checkpoint_path,
+        f"globalver_{current_ver}_inneropt_{inner_opt_step}{path_suffix}",
+    )
+
+    save_retries = max(1, int(get_nested_attr(config, "ckpt.checkpoint_save_retries", 2)))
+    backoff_base = _train_perf_float(config, "checkpoint_save_retry_backoff_sec", 5.0)
+    backoff_max = _train_perf_float(config, "checkpoint_save_retry_backoff_max_sec", 30.0)
+    save_ok = False
+    last_save_err: BaseException | None = None
+    for s_attempt in range(1, save_retries + 1):
+        try:
+            save_checkpoint(
+                checkpoint_path=ckpt_path,
+                model=model,
+                inner_optimizer=inner_optimizer,
+                scheduler=scheduler,
+                loss=loss_batch.item(),
+                inner_scaler=inner_scaler,
+                data_loader=train_dataloader,
+                save_global_state=rank == 0,
+                rank=rank,
+                save_model_by_expert_group=True,
+                expert_manager=expert_manager,
+                strict_sharding=get_nested_attr(config, "ckpt.strict_sharding", False),
+                active_expert_group_id=config.task.exp.group_id,
+            )
+            save_ok = True
+            break
+        except Exception as se:
+            last_save_err = se
+            logger.warning(
+                "checkpoint save failed; will retry if attempts remain",
+                attempt=s_attempt,
+                max_attempts=save_retries,
+                error=str(se),
+                exc_info=True,
+            )
+            if s_attempt < save_retries and backoff_base > 0:
+                time.sleep(min(backoff_base * s_attempt, backoff_max))
+
+    if not save_ok:
+        logger.error(
+            "checkpoint save abandoned after retries; continuing training",
+            error=str(last_save_err) if last_save_err else None,
+        )
+    elif (
+        rank == 0
+        and getattr(config.ckpt, "validator_parity_precheck", True)
+        and config.ckpt.checkpoint_path is not None
+    ):
+        try:
+            ok, pre_reason = precheck_miner_checkpoint_validator_parity(
+                checkpoint_dir=Path(ckpt_path),
+                wallet=wallet,
+                expert_group=config.task.exp.group_id,
+                expert_group_assignment=expert_manager.expert_group_assignment,
+            )
+        except Exception as pe:
+            ok, pre_reason = False, f"precheck raised: {pe}"
+            logger.error("validator parity precheck crashed", error=str(pe), exc_info=True)
+        if not ok:
+            shutil.rmtree(ckpt_path, ignore_errors=True)
+            if get_nested_attr(config, "ckpt.continue_on_parity_precheck_failure", True):
+                logger.error(
+                    "checkpoint failed validator parity precheck; discarded, continuing training",
+                    reason=pre_reason,
+                )
+            else:
+                raise RuntimeError(f"checkpoint failed validator parity precheck: {pre_reason}")
+
+    if save_ok and config.ckpt.checkpoint_topk is not None:
+        ckpt_deleted = delete_old_checkpoints(config.ckpt.checkpoint_path, config.ckpt.checkpoint_topk)
+        if ckpt_deleted:
+            logger.info(f"Deleted old checkpoints: {ckpt_deleted}")
+
+    logger.info("reached barrier, waiting for complete checkpoint saving")
+    return save_ok
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
@@ -425,6 +551,8 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
         current_model_meta,
     ) = setup_training(config, rank, device, tokenizer, subtensor, wallet, current_model_meta=None)
 
+    _ckpt_poll_state: dict[str, Any] = {}
+
     # === training ===
     precision = get_nested_attr(config, "model.precision", "fp16-mixed")
     if precision == "bf16-mixed" and torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
@@ -686,6 +814,37 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                     new_model_hash = get_model_hash(model.state_dict(), hex=True)
                     logger.info("Updated model", old_model_hash=old_model_hash, new_model_hash=new_model_hash)
 
+                # === pre-commit flush (miner_io signals N blocks before MinerCommit1) ===
+                if config.ckpt.checkpoint_path is not None:
+                    sig_path = pre_commit_checkpoint_request_path(config.ckpt.checkpoint_path)
+                    if sig_path.exists():
+                        logger.info(
+                            "pre_commit checkpoint flush — saving before miner commit window",
+                            inner_opt_step=inner_opt_step,
+                        )
+                        flush_ok = save_miner_training_checkpoint(
+                            reason="pre_commit_flush",
+                            config=config,
+                            rank=rank,
+                            wallet=wallet,
+                            model=model,
+                            inner_optimizer=inner_optimizer,
+                            scheduler=scheduler,
+                            inner_scaler=inner_scaler,
+                            train_dataloader=train_dataloader,
+                            expert_manager=expert_manager,
+                            loss_batch=loss_batch,
+                            inner_opt_step=inner_opt_step,
+                            current_model_meta=current_model_meta,
+                        )
+                        if world_size > 1 and dist.is_initialized():
+                            dist.barrier()
+                        if rank == 0 and flush_ok:
+                            try:
+                                sig_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+
             # === Log metric (throttle: legacy stride vs status_log_interval) ===
             _legacy_status = max(round(config.local_par.global_opt_interval * 0.02), 1)
             _status_stride = max(_legacy_status, _perf_interval(config, "status_log_interval", 200))
@@ -735,7 +894,9 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                         logger.info("Sleeping until PhaseNames.distribute starts...")
                         wait_till(config, phase_name=PhaseNames.distribute)
                     
-                        time.sleep(15)
+                        _net_sleep = _train_perf_float(config, "dataloader_network_extra_sleep_sec", 15.0)
+                        if _net_sleep > 0:
+                            time.sleep(_net_sleep)
                     
                         # Rebuild ONLY the dataloader to recover the network stream
                         logger.info("Rebuilding dataloader after network timeout...")
@@ -759,7 +920,9 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                         logger.info("Sleeping until PhaseNames.distribute starts...")
                         wait_till(config, phase_name=PhaseNames.distribute)
                     
-                        time.sleep(15)
+                        _net_sleep = _train_perf_float(config, "dataloader_network_extra_sleep_sec", 15.0)
+                        if _net_sleep > 0:
+                            time.sleep(_net_sleep)
                     
                         # Rebuild ONLY the dataloader to recover the network stream
                         logger.info("Rebuilding dataloader after network timeout...")
@@ -802,87 +965,21 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 and config.ckpt.checkpoint_interval is not None
                 and inner_opt_step % config.ckpt.checkpoint_interval == 0
             ):
-                logger.info("(4) Saving checkpoint")
-
-                min_v, max_v = get_allowed_version_range(config)
-                base_ver = current_model_meta.global_ver if current_model_meta else None
-                current_ver = clamp_global_ver_for_commit(base_ver, min_v, max_v)
-
-                ckpt_path = os.path.join(
-                    config.ckpt.checkpoint_path,
-                    f"globalver_{current_ver}_inneropt_{inner_opt_step}",
+                save_miner_training_checkpoint(
+                    reason="interval",
+                    config=config,
+                    rank=rank,
+                    wallet=wallet,
+                    model=model,
+                    inner_optimizer=inner_optimizer,
+                    scheduler=scheduler,
+                    inner_scaler=inner_scaler,
+                    train_dataloader=train_dataloader,
+                    expert_manager=expert_manager,
+                    loss_batch=loss_batch,
+                    inner_opt_step=inner_opt_step,
+                    current_model_meta=current_model_meta,
                 )
-
-                save_retries = max(1, int(get_nested_attr(config, "ckpt.checkpoint_save_retries", 2)))
-                save_ok = False
-                last_save_err: BaseException | None = None
-                for s_attempt in range(1, save_retries + 1):
-                    try:
-                        save_checkpoint(
-                            checkpoint_path=ckpt_path,
-                            model=model,
-                            inner_optimizer=inner_optimizer,
-                            scheduler=scheduler,
-                            loss=loss_batch.item(),
-                            inner_scaler=inner_scaler,
-                            data_loader=train_dataloader,
-                            save_global_state=rank == 0,
-                            rank=rank,
-                            save_model_by_expert_group=True,
-                            expert_manager=expert_manager,
-                            strict_sharding=get_nested_attr(config, "ckpt.strict_sharding", False),
-                            active_expert_group_id=config.task.exp.group_id,
-                        )
-                        save_ok = True
-                        break
-                    except Exception as se:
-                        last_save_err = se
-                        logger.warning(
-                            "checkpoint save failed; will retry if attempts remain",
-                            attempt=s_attempt,
-                            max_attempts=save_retries,
-                            error=str(se),
-                            exc_info=True,
-                        )
-                        if s_attempt < save_retries:
-                            time.sleep(min(5.0 * s_attempt, 30.0))
-
-                if not save_ok:
-                    logger.error(
-                        "checkpoint save abandoned after retries; continuing training",
-                        error=str(last_save_err) if last_save_err else None,
-                    )
-                elif (
-                    rank == 0
-                    and getattr(config.ckpt, "validator_parity_precheck", True)
-                    and config.ckpt.checkpoint_path is not None
-                ):
-                    try:
-                        ok, reason = precheck_miner_checkpoint_validator_parity(
-                            checkpoint_dir=Path(ckpt_path),
-                            wallet=wallet,
-                            expert_group=config.task.exp.group_id,
-                            expert_group_assignment=expert_manager.expert_group_assignment,
-                        )
-                    except Exception as pe:
-                        ok, reason = False, f"precheck raised: {pe}"
-                        logger.error("validator parity precheck crashed", error=str(pe), exc_info=True)
-                    if not ok:
-                        shutil.rmtree(ckpt_path, ignore_errors=True)
-                        if get_nested_attr(config, "ckpt.continue_on_parity_precheck_failure", True):
-                            logger.error(
-                                "checkpoint failed validator parity precheck; discarded, continuing training",
-                                reason=reason,
-                            )
-                        else:
-                            raise RuntimeError(f"checkpoint failed validator parity precheck: {reason}")
-
-                if save_ok and config.ckpt.checkpoint_topk is not None:
-                    ckpt_deleted = delete_old_checkpoints(config.ckpt.checkpoint_path, config.ckpt.checkpoint_topk)
-                    if ckpt_deleted:
-                        logger.info(f"Deleted old checkpoints: {ckpt_deleted}")
-
-                logger.info("reached barrier, waiting for complete checkpoint saving")
                 # dist.barrier(device_ids=[rank])
 
             # === reload model (poll validator checkpoint infrequently — was every step) ===
@@ -891,17 +988,26 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 if inner_opt_step % poll_iv == 0:
                     logger.debug("(5) validator checkpoint poll", inner_opt_step=inner_opt_step)
 
-                    newest_checkpoint = select_best_checkpoint(
+                    scanned, newest_checkpoint = poll_best_checkpoint_if_dirs_changed(
                         primary_dir=config.ckpt.validator_checkpoint_path,
                         secondary_dir=config.ckpt.checkpoint_path,
+                        resume=config.ckpt.resume_from_ckpt,
+                        state=_ckpt_poll_state,
+                        primary_mtime_only=_train_perf_attr(
+                            config, "validator_checkpoint_poll_primary_mtime_only", True
+                        ),
                     )
-
-                    if current_model_meta is None or newest_checkpoint > current_model_meta:
+                    if not scanned:
+                        pass
+                    elif current_model_meta is None or (
+                        newest_checkpoint is not None and newest_checkpoint > current_model_meta
+                    ):
                         logger.info(
                             "Should reload model",
                             newest_checkpoint=newest_checkpoint,
                             current_model_meta=current_model_meta,
                         )
+                        invalidate_validator_checkpoint_poll_state(_ckpt_poll_state)
                         free_cuda_models(
                             models=[model],
                             optimizers=[inner_optimizer],
@@ -918,10 +1024,7 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                         logger.info(
                             "restarting model",
                             current_model_meta=current_model_meta,
-                            largest_avail_model=select_best_checkpoint(
-                                primary_dir=config.ckpt.validator_checkpoint_path,
-                                secondary_dir=config.ckpt.checkpoint_path,
-                            ),
+                            largest_avail_model=newest_checkpoint,
                         )
                         reload_attempts = max(1, int(_train_perf_attr(config, "reload_model_max_attempts", 5)))
                         reload_sleep = float(_train_perf_attr(config, "reload_model_retry_sleep_sec", 15.0))
@@ -977,7 +1080,9 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                                 if torch.cuda.is_available():
                                     torch.cuda.empty_cache()
                                 wait_till(config, phase_name=PhaseNames.distribute)
-                                time.sleep(15)
+                                _rec = _train_perf_float(config, "post_distribute_recovery_sleep_sec", 15.0)
+                                if _rec > 0:
+                                    time.sleep(_rec)
                                 return train_worker(rank, world_size, config)
                             if last_reload_exc is not None:
                                 raise last_reload_exc
@@ -1048,7 +1153,7 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             wait_till(config, phase_name=PhaseNames.distribute)
-            time.sleep(15)
+            _sleep_post_distribute_recovery(config)
             return train_worker(rank, world_size, config)
 
     except KeyboardInterrupt:
@@ -1073,7 +1178,7 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
             torch.cuda.empty_cache()
             gc.collect()
             wait_till(config, phase_name=PhaseNames.distribute)
-            time.sleep(15)
+            _sleep_post_distribute_recovery(config)
             return train_worker(rank, world_size, config)
 
         if _is_streaming_timeout_error(e):
@@ -1089,7 +1194,7 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
             torch.cuda.empty_cache()
             gc.collect()
             wait_till(config, phase_name=PhaseNames.distribute)
-            time.sleep(15)
+            _sleep_post_distribute_recovery(config)
             return train_worker(rank, world_size, config)
 
         if _is_cuda_oom_error(e) and _train_perf_attr(config, "recover_cuda_oom_with_worker_restart", True):
@@ -1112,7 +1217,7 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             wait_till(config, phase_name=PhaseNames.distribute)
-            time.sleep(15)
+            _sleep_post_distribute_recovery(config)
             return train_worker(rank, world_size, config)
 
         if _train_perf_attr(config, "restart_worker_on_unhandled_training_error", True) and not isinstance(
@@ -1138,7 +1243,7 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             wait_till(config, phase_name=PhaseNames.distribute)
-            time.sleep(15)
+            _sleep_post_distribute_recovery(config)
             return train_worker(rank, world_size, config)
 
         logger.error("Quit training", exc_info=True)

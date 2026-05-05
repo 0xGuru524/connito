@@ -322,6 +322,25 @@ class MinerTrainPerfCfg(BaseConfig):
     # When True, uncaught exceptions in the step loop trigger a full worker restart
     # (after distribute wait) instead of exiting the process.
     restart_worker_on_unhandled_training_error: bool = True
+    # Extra sleep after ``wait_till(distribute)`` on streaming / dataloader recovery paths.
+    dataloader_network_extra_sleep_sec: float = 15.0
+    # Exponential backoff between ``save_checkpoint`` retries: ``min(base * attempt, max)``.
+    checkpoint_save_retry_backoff_sec: float = 5.0
+    checkpoint_save_retry_backoff_max_sec: float = 30.0
+    # Sleep after ``wait_till(distribute)`` before ``train_worker`` restarts (OOM, errors, epoch rebuild).
+    post_distribute_recovery_sleep_sec: float = 15.0
+    # When True, validator checkpoint poll uses only ``validator_checkpoint_path`` mtime
+    # to skip ``select_best_checkpoint`` (full dir listing) if the validator tree unchanged.
+    validator_checkpoint_poll_primary_mtime_only: bool = True
+
+
+class MinerIoCfg(BaseConfig):
+    """Sidecar process ``python -m connito.miner.model_io`` — scheduling / chain I/O."""
+
+    # ``0`` disables. Writes ``miner_io_heartbeat.json`` under ``ckpt.checkpoint_path`` and logs INFO.
+    heartbeat_interval_sec: float = 60.0
+    # Backoff when ``scheduler_service`` hits a transient error.
+    scheduler_error_backoff_sec: float = 30.0
 
 
 class ScheduleCfg(BaseConfig):
@@ -348,6 +367,10 @@ class CheckpointCfg(BaseConfig):
     continue_on_parity_precheck_failure: bool = True
     # Retries for disk / transient errors around ``save_checkpoint``.
     checkpoint_save_retries: PositiveInt = 2
+    # ``miner_io`` waits this many blocks *before* ``MinerCommit1``, then drops a
+    # filesystem signal so ``train`` can flush a checkpoint before the commit window.
+    # ``0`` disables (scheduler only waits for ``MinerCommit1`` as before).
+    pre_commit_checkpoint_blocks_before: int = 0
     # Legacy compatibility knob. Miner checkpoint downloads pull from HF only,
     # but older configs may still include this field.
     download_concurrency: PositiveInt = 4
@@ -825,6 +848,7 @@ class MinerConfig(WorkerConfig):
     role: str = "miner"
     local_par: ParallelismCfg = Field(default_factory=ParallelismCfg)
     train_perf: MinerTrainPerfCfg = Field(default_factory=MinerTrainPerfCfg)
+    miner_io: MinerIoCfg = Field(default_factory=MinerIoCfg)
 
     @model_validator(mode="after")
     def _derive_all(self):
