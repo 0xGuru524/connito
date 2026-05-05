@@ -19,6 +19,7 @@ def free_cuda_models(
     move_to_cpu_first: bool = True,
     clear_ipc: bool = True,
     sync_before: bool = True,
+    reset_dynamo: bool = False,
 ):
     """
     Release GPU memory held by models/optimizers.
@@ -45,16 +46,15 @@ def free_cuda_models(
     Notes:
       - torch.cuda.empty_cache() only returns *unused cached blocks* to the driver.
         Any still-referenced tensor keeps its memory. That’s why we delete refs first.
-      - If you used torch.compile, you may also wish to reset compile caches:
-            import torch._dynamo as dynamo; dynamo.reset()
-        (This is optional and uses internal APIs; only do it if you know you need it.)
+      - If you used torch.compile, pass ``reset_dynamo=True`` to clear compile caches
+        (uses ``torch._dynamo.reset()``).
     """
 
     logger.info("Free cuda models start")
     # Normalize inputs
     if isinstance(models, torch.nn.Module):
         models = [models]
-    models = list(models)
+    models = [m for m in models if m is not None]
     optimizers = list(optimizers) if optimizers is not None else []
 
     # 1) Sync so we don't free buffers that are still in use by queued kernels
@@ -96,6 +96,14 @@ def free_cuda_models(
     del models
     del optimizers
     gc.collect()
+
+    if reset_dynamo:
+        try:
+            import torch._dynamo as dynamo
+
+            dynamo.reset()
+        except Exception as e:
+            logger.warning("torch._dynamo.reset failed during cleanup", error=str(e))
 
     # 5) Return unused cached blocks to the driver (and clear IPC if requested)
     if torch.cuda.is_available():

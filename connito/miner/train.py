@@ -1,7 +1,11 @@
+from __future__ import annotations
+
 import datetime
 import gc
 import math
 import os
+from pathlib import Path
+import shutil
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -19,10 +23,11 @@ from transformers import (
     get_cosine_schedule_with_warmup,
 )
 
+from connito.miner.submission_precheck import precheck_miner_checkpoint_validator_parity
 from connito.miner.train_helper import free_cuda_models, get_status
 from connito.shared.app_logging import configure_logging, structlog
 from connito.shared.chain import setup_chain_worker
-from connito.shared.cycle import wait_till, PhaseNames
+from connito.shared.cycle import get_allowed_version_range, wait_till, PhaseNames
 from connito.shared.checkpoint_helper import (
     load_checkpoint,
     save_checkpoint,
@@ -38,12 +43,102 @@ from connito.shared.evaluate import evaluate_model
 from connito.shared.expert_manager import ExpertManager
 from connito.shared.helper import get_model_hash, get_nested_attr, sum_model_gradients
 from connito.shared.metrics import MetricLogger
+from connito.shared.miner_version_gate import clamp_global_ver_for_commit
 from connito.shared.model import freeze_parameters, load_model
 from connito.shared.modeling.mycelia import get_base_tokenizer
 
 configure_logging()
 logger = structlog.get_logger(__name__)
-torch.autograd.set_detect_anomaly(True)
+
+
+def _configure_autograd_anomaly(config: MinerConfig) -> None:
+    env_on = os.environ.get("CONNITO_AUTOGRAD_DETECT_ANOMALY", "").strip().lower() in ("1", "true", "yes")
+    cfg_on = bool(
+        getattr(config, "train_perf", None) and config.train_perf.autograd_detect_anomaly
+    )
+    if env_on or cfg_on:
+        torch.autograd.set_detect_anomaly(True)
+        logger.warning("torch.autograd anomaly detection enabled", env=env_on, config=cfg_on)
+
+
+def _maybe_aggressive_memory_cleanup(device: torch.device, config: MinerConfig) -> None:
+    perf = getattr(config, "train_perf", None)
+    if perf is None or not perf.aggressive_cuda_memory_cleanup:
+        return
+    gc.collect()
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _apply_cuda_perf_heuristics(device: torch.device, config: MinerConfig) -> None:
+    if device.type != "cuda":
+        return
+    perf = getattr(config, "train_perf", None)
+    if perf is None or perf.allow_tf32:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    if perf is None or perf.cudnn_benchmark:
+        torch.backends.cudnn.benchmark = True
+    prec = "high" if perf is None else getattr(perf, "matmul_precision", "high")
+    try:
+        torch.set_float32_matmul_precision(prec)
+    except Exception:
+        pass
+    if perf is None or getattr(perf, "prefer_flash_sdp", True):
+        try:
+            if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "enable_flash_sdp"):
+                torch.backends.cuda.enable_flash_sdp(True)
+                torch.backends.cuda.enable_mem_efficient_sdp(True)
+                torch.backends.cuda.enable_math_sdp(True)
+        except Exception:
+            pass
+
+
+def _train_used_torch_compile(config: MinerConfig) -> bool:
+    perf = getattr(config, "train_perf", None)
+    return bool(perf and getattr(perf, "torch_compile", False))
+
+
+def _train_perf_attr(config: MinerConfig, name: str, default):
+    perf = getattr(config, "train_perf", None)
+    if perf is None:
+        return default
+    return getattr(perf, name, default)
+
+
+def _is_cuda_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cuda out of memory" in msg
+
+
+def _maybe_torch_compile(model: torch.nn.Module, config: MinerConfig) -> torch.nn.Module:
+    perf = getattr(config, "train_perf", None)
+    if perf is None or not getattr(perf, "torch_compile", False):
+        return model
+    mode = getattr(perf, "torch_compile_mode", "default")
+    dynamic = getattr(perf, "torch_compile_dynamic", True)
+    try:
+        out = torch.compile(model, mode=mode, dynamic=dynamic)  # type: ignore[assignment]
+        logger.info("torch.compile enabled", mode=mode, dynamic=dynamic)
+        return out
+    except Exception as e:
+        logger.warning("torch.compile failed; continuing eager", error=str(e))
+        return model
+
+
+def _perf_interval(config: MinerConfig, attr: str, default: int) -> int:
+    perf = getattr(config, "train_perf", None)
+    if perf is None:
+        return default
+    return int(getattr(perf, attr, default))
+
+
+def _should_log_at_inner_step(inner_opt_step: int, interval: int) -> bool:
+    if interval <= 0:
+        return False
+    return inner_opt_step % interval == 0
 
 
 def _is_streaming_timeout_error(error: Exception) -> bool:
@@ -112,7 +207,8 @@ def setup_training(
     torch.amp.GradScaler,  # inner_scaler
     torch.optim.lr_scheduler.LRScheduler,  # scheduler
     "ExpertManager",  # em
-    StatefulDataLoader,
+    StatefulDataLoader,  # train_dataloader
+    StatefulDataLoader,  # eval_dataloader (HF validation split; does not share train iterator)
     dict,  # current model version
 ]:
     """
@@ -181,7 +277,18 @@ def setup_training(
             expert_group_id=config.task.exp.group_id,
             sample_param_names=sample_names,
         )
-    inner_optimizer = torch.optim.AdamW(trainable_params, lr=config.opt.lr, weight_decay=0.1, betas=(0.9, 0.95))
+    try:
+        inner_optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=config.opt.lr,
+            weight_decay=0.1,
+            betas=(0.9, 0.95),
+            fused=device.type == "cuda",
+        )
+    except TypeError:
+        inner_optimizer = torch.optim.AdamW(
+            trainable_params, lr=config.opt.lr, weight_decay=0.1, betas=(0.9, 0.95)
+        )
 
     # === scheduler === (for inner optimizer)
     logger.debug("init - scheduler")
@@ -209,27 +316,44 @@ def setup_training(
     train_dataloader = get_dataloader(
         config, rank=rank, world_size=config.task.exp.data.world_size, tokenizer=tokenizer
     )
+    logger.debug("init - eval dataloader (validation split / separate stream)")
+    eval_dataloader = get_dataloader(
+        config,
+        rank=rank,
+        world_size=config.task.exp.data.world_size,
+        tokenizer=tokenizer,
+        train=False,
+    )
 
     # === load checkpoint (if any) ===
     logger.debug("init - load checkpoint")
-    resume = False
+    latest_checkpoint: ModelCheckpoint | None = None
+    resume = bool(get_nested_attr(config, "ckpt.resume_from_ckpt", False))
+    if resume and config.ckpt.checkpoint_path is not None:
+        latest_checkpoint = select_best_checkpoint(
+            config.ckpt.checkpoint_path, resume=resume
+        )
 
-    if get_nested_attr(config, "ckpt.resume_from_ckpt", False):
-        latest_checkpoint = select_best_checkpoint(config.ckpt.checkpoint_path, resume=config.ckpt.resume_from_ckpt)
-
-    if get_nested_attr(config, "resume_from_ckpt", False) and resume and latest_checkpoint.path is not None:
+    if (
+        resume
+        and latest_checkpoint is not None
+        and latest_checkpoint.path is not None
+    ):
         _ = load_checkpoint(
-            config=config,
-            checkpoint_path=latest_checkpoint.path,
+            str(latest_checkpoint.path),
+            config,
+            rank,
+            device,
+            model=model,
             inner_optimizer=inner_optimizer,
             scheduler=scheduler,
             inner_scaler=inner_scaler,
-            rank=rank,
-            device=device,
             data_loader=train_dataloader,
+            expert_groups=[config.task.exp.group_id],
         )
 
     logger.info("setup_training: success!")
+    model = _maybe_torch_compile(model, config)
     return (
         model,
         inner_optimizer,
@@ -237,6 +361,7 @@ def setup_training(
         scheduler,
         expert_manager,
         train_dataloader,
+        eval_dataloader,
         model_checkpoint,
     )
 
@@ -266,6 +391,7 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
 
     # === set logging ===
     metric_logger = MetricLogger(config, rank)
+    _configure_autograd_anomaly(config)
 
     # === set up chain worker ===
     # subtensor is the archive connection (needed for historical chain-commit
@@ -283,7 +409,9 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
 
     # === mis ===
     device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
+    _apply_cuda_perf_heuristics(device, config)
     tokenizer = get_base_tokenizer(config)
+    data_pin_memory = bool(getattr(config.task.exp.data, "pin_memory", True))
 
     # === set up training ===
     (
@@ -293,6 +421,7 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
         scheduler,
         expert_manager,
         train_dataloader,
+        eval_dataloader,
         current_model_meta,
     ) = setup_training(config, rank, device, tokenizer, subtensor, wallet, current_model_meta=None)
 
@@ -303,6 +432,13 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
         precision = "fp16-mixed"
     amp_enabled = precision in ("fp16-mixed", "bf16-mixed")
     autocast_dtype = torch.float16 if precision == "fp16-mixed" else torch.bfloat16
+    logger.info(
+        "miner training precision",
+        model_precision=config.model.precision,
+        effective_precision=precision,
+        autocast_dtype=str(autocast_dtype),
+        grad_scaler_enabled=inner_scaler.is_enabled(),
+    )
     autocast_device = "cuda" if device.type == "cuda" else "cpu"
     loss_batch = torch.tensor(0, dtype=torch.float32, device=device)
     aux_loss_batch = torch.tensor(0, dtype=torch.float32, device=device)
@@ -347,8 +483,9 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 if training_start_time is None:
                     training_start_time = time.time()
                 batch_device = {}
+                non_blocking = data_pin_memory and device.type == "cuda"
                 for key in batch.keys():
-                    batch_device[key] = batch[key].to(device)
+                    batch_device[key] = batch[key].to(device, non_blocking=non_blocking)
                 labels = batch_device.get("labels")
                 if labels is not None:
                     valid_labels = labels.ne(-100)
@@ -357,14 +494,22 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                         logger.warning("Skipping batch with no valid labels", step=step)
                         continue
 
+                accum = config.local_par.gradient_accumulation_steps
+                router_aux_coef = float(get_nested_attr(config, "moe.router_aux_loss_coef", 1.0))
+
                 with torch.amp.autocast(autocast_device, enabled=amp_enabled, dtype=autocast_dtype):
                     outputs = model(**batch_device)
 
-                    loss = outputs.loss / config.local_par.gradient_accumulation_steps
-                    # aux_loss = outputs.aux_loss / config.local_par.gradient_accumulation_steps if outputs.aux_loss is not None else torch.tensor(0)
-                    aux_loss = torch.tensor(0.0, dtype=torch.float32, device=device)
+                    loss = outputs.loss / accum
+                    aux_raw = getattr(outputs, "aux_loss", None)
+                    if aux_raw is not None and router_aux_coef != 0.0:
+                        aux_scaled = (router_aux_coef * aux_raw) / accum
+                    else:
+                        aux_scaled = torch.zeros((), dtype=loss.dtype, device=loss.device)
 
-                if not torch.isfinite(loss):
+                total_loss = loss + aux_scaled
+
+                if not torch.isfinite(total_loss):
                     consecutive_non_finite_batches += 1
                     logits = outputs.logits
                     logits_finite = torch.isfinite(logits)
@@ -379,6 +524,11 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                     logger.warning(
                         "Non-finite loss detected, skipping batch",
                         loss=float(outputs.loss.item()) if outputs.loss.numel() == 1 else None,
+                        aux_loss=(
+                            float(aux_raw.item())
+                            if (aux_raw is not None and torch.is_tensor(aux_raw) and aux_raw.numel() == 1)
+                            else None
+                        ),
                         logits_min=logits_min,
                         logits_max=logits_max,
                         logits_finite_ratio=logits_finite_ratio,
@@ -395,42 +545,47 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                             "Non-finite loss persisted for "
                             f"{consecutive_non_finite_batches} consecutive batches"
                         )
-                    del loss, aux_loss, batch_device, outputs
-                    gc.collect()
+                    del total_loss, loss, aux_scaled, batch_device, outputs
+                    _maybe_aggressive_memory_cleanup(device, config)
                     continue
                 consecutive_non_finite_batches = 0
-                logger.info("batch loss", loss=outputs.loss.item(), inner_opt_step=inner_opt_step)
+                if _should_log_at_inner_step(
+                    inner_opt_step, _perf_interval(config, "inner_step_log_interval", 100)
+                ):
+                    log_payload = {"loss": outputs.loss.item(), "inner_opt_step": inner_opt_step}
+                    if aux_raw is not None and torch.is_tensor(aux_raw) and aux_raw.numel() == 1:
+                        log_payload["aux_loss"] = float(aux_raw.item())
+                    logger.info("batch loss", **log_payload)
 
                 loss_batch += loss.item()
-                aux_loss_batch += aux_loss.item()
+                aux_loss_batch += float(aux_scaled.item())
 
-                inner_scaler.scale(loss).backward()
+                inner_scaler.scale(total_loss).backward()
 
-                grad_total = sum_model_gradients(model)
-                sample_grads = []
-                for name, param in model.named_parameters():
-                    if param.requires_grad:
-                        p_norm = param.norm().item()
-                        grad_norm = param.grad.norm().item() if param.grad is not None else 0.0
-                        sample_grads.append((name, grad_norm, p_norm))
-                        if len(sample_grads) >= 5:
-                            break
-
-                # === Aggressively free intermediate tensors ===
-                del loss, aux_loss, batch_device, outputs
-                gc.collect()
+                # === free intermediate tensors ===
+                del total_loss, loss, aux_scaled, batch_device, outputs
+                _maybe_aggressive_memory_cleanup(device, config)
 
             # === inner optimizer ===
             if not is_start_step and is_inner_optimizer_step:
-                logger.info(
-                    "(1) Start epoch training",
-                    step=step,
-                    inner_opt_step=inner_opt_step,
-                    is_inner_optimizer_step=is_inner_optimizer_step,
-                    gradient_accumulation_steps=config.local_par.gradient_accumulation_steps,
-                    current_model_meta=current_model_meta,
+                log_optimizer = _should_log_at_inner_step(
+                    inner_opt_step, _perf_interval(config, "optimizer_log_interval", 25)
                 )
-                old_model_hash = get_model_hash(model.state_dict(), hex=True)
+                if log_optimizer:
+                    logger.info(
+                        "(1) Start epoch training",
+                        step=step,
+                        inner_opt_step=inner_opt_step,
+                        is_inner_optimizer_step=is_inner_optimizer_step,
+                        gradient_accumulation_steps=config.local_par.gradient_accumulation_steps,
+                        current_model_meta=current_model_meta,
+                    )
+                mh_interval = _perf_interval(config, "model_hash_log_interval", 0)
+                old_model_hash = (
+                    get_model_hash(model.state_dict(), hex=True)
+                    if mh_interval > 0 and inner_opt_step % mh_interval == 0
+                    else None
+                )
 
                 non_finite_grad_params = []
                 for n, p in model.named_parameters():
@@ -479,16 +634,17 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                     inner_optimizer.step()
                     step_skipped = False
 
-                logger.info(
-                    "GradScaler for optimizer step",
-                    grad_norm=grad_norm,
-                    grad_sum=sum_model_gradients(model),
-                    scale_before=scale_before,
-                    scale_after=scale_after,
-                    skipped=step_skipped,
-                )
+                if log_optimizer:
+                    logger.info(
+                        "GradScaler for optimizer step",
+                        grad_norm=grad_norm,
+                        grad_sum=sum_model_gradients(model),
+                        scale_before=scale_before,
+                        scale_after=scale_after,
+                        skipped=step_skipped,
+                    )
 
-                if inner_scaler.is_enabled():
+                if log_optimizer and inner_scaler.is_enabled():
                     logger.info("Scaler updated", scale_after=scale_after)
 
                 if step_skipped:
@@ -496,7 +652,8 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
 
                 if not step_skipped:
                     scheduler.step()
-                    logger.info("scheduler step", lr=inner_optimizer.param_groups[0]["lr"])
+                    if log_optimizer:
+                        logger.info("scheduler step", lr=inner_optimizer.param_groups[0]["lr"])
                 else:
                     logger.warning("Skipping scheduler step because optimizer step was skipped", step=step)
 
@@ -522,18 +679,17 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 total_training_time += training_time
                 training_start_time = None
 
-                # === Clear memory after optimizer step ===
-                gc.collect()
-                torch.cuda.empty_cache()
+                # === optional memory cleanup (legacy: enable train_perf.aggressive_cuda_memory_cleanup) ===
+                _maybe_aggressive_memory_cleanup(device, config)
 
-                new_model_hash = get_model_hash(model.state_dict(), hex=True)
-                logger.info("Updated model", old_model_hash=old_model_hash, new_model_hash=new_model_hash)
+                if old_model_hash is not None:
+                    new_model_hash = get_model_hash(model.state_dict(), hex=True)
+                    logger.info("Updated model", old_model_hash=old_model_hash, new_model_hash=new_model_hash)
 
-            # === Log metric ===
-            if (
-                is_inner_optimizer_step
-                and inner_opt_step % max(round(config.local_par.global_opt_interval * 0.02), 1) == 0
-            ):
+            # === Log metric (throttle: legacy stride vs status_log_interval) ===
+            _legacy_status = max(round(config.local_par.global_opt_interval * 0.02), 1)
+            _status_stride = max(_legacy_status, _perf_interval(config, "status_log_interval", 200))
+            if is_inner_optimizer_step and inner_opt_step % _status_stride == 0:
                 logger.info("(2) Logging step", loss_batch=loss_batch, aux_loss_batch=aux_loss_batch)
                 metrics = get_status(
                     config=config,
@@ -553,8 +709,15 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 logger.info("(3) Local evaluation")
 
                 try:
+                    _ev_cap = max(1, _perf_interval(config, "local_eval_max_batches", 32))
                     val_metric = evaluate_model(
-                        rank=rank, step=inner_opt_step, model=model, eval_dataloader=train_dataloader, device=device
+                        step=inner_opt_step,
+                        model=model,
+                        eval_dataloader=eval_dataloader,
+                        device=device,
+                        max_eval_batches=_ev_cap,
+                        rank=rank,
+                        model_precision=precision,
                     )
 
                 except (FileNotFoundError, ConnectionError, TimeoutError, RuntimeError) as e:
@@ -579,6 +742,13 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                         train_dataloader = get_dataloader(
                             config, rank=rank, world_size=config.task.exp.data.world_size, tokenizer=tokenizer
                         )
+                        eval_dataloader = get_dataloader(
+                            config,
+                            rank=rank,
+                            world_size=config.task.exp.data.world_size,
+                            tokenizer=tokenizer,
+                            train=False,
+                        )
                         break
                     else:
                         # If it's a CUDA Out of Memory or shape mismatch, crash normally
@@ -595,6 +765,13 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                         logger.info("Rebuilding dataloader after network timeout...")
                         train_dataloader = get_dataloader(
                             config, rank=rank, world_size=config.task.exp.data.world_size, tokenizer=tokenizer
+                        )
+                        eval_dataloader = get_dataloader(
+                            config,
+                            rank=rank,
+                            world_size=config.task.exp.data.world_size,
+                            tokenizer=tokenizer,
+                            train=False,
                         )
                         break
                     raise
@@ -627,35 +804,80 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
             ):
                 logger.info("(4) Saving checkpoint")
 
-                # ckpt_path = os.path.join(
-                #     config.ckpt.checkpoint_path,
-                #     f"globalver_{current_model_meta.global_ver}_inneropt_{inner_opt_step}",
-                # )
-                
-                current_ver = current_model_meta.global_ver if current_model_meta else 0
+                min_v, max_v = get_allowed_version_range(config)
+                base_ver = current_model_meta.global_ver if current_model_meta else None
+                current_ver = clamp_global_ver_for_commit(base_ver, min_v, max_v)
 
                 ckpt_path = os.path.join(
                     config.ckpt.checkpoint_path,
                     f"globalver_{current_ver}_inneropt_{inner_opt_step}",
                 )
 
-                save_checkpoint(
-                    checkpoint_path=ckpt_path,
-                    model=model,
-                    inner_optimizer=inner_optimizer,
-                    scheduler=scheduler,
-                    loss=loss_batch.item(),
-                    inner_scaler=inner_scaler,
-                    data_loader=train_dataloader,
-                    save_global_state=rank == 0,
-                    rank=rank,
-                    save_model_by_expert_group=True,
-                    expert_manager=expert_manager,
-                    strict_sharding=get_nested_attr(config, "ckpt.strict_sharding", False),
-                    active_expert_group_id=config.task.exp.group_id,
-                )
+                save_retries = max(1, int(get_nested_attr(config, "ckpt.checkpoint_save_retries", 2)))
+                save_ok = False
+                last_save_err: BaseException | None = None
+                for s_attempt in range(1, save_retries + 1):
+                    try:
+                        save_checkpoint(
+                            checkpoint_path=ckpt_path,
+                            model=model,
+                            inner_optimizer=inner_optimizer,
+                            scheduler=scheduler,
+                            loss=loss_batch.item(),
+                            inner_scaler=inner_scaler,
+                            data_loader=train_dataloader,
+                            save_global_state=rank == 0,
+                            rank=rank,
+                            save_model_by_expert_group=True,
+                            expert_manager=expert_manager,
+                            strict_sharding=get_nested_attr(config, "ckpt.strict_sharding", False),
+                            active_expert_group_id=config.task.exp.group_id,
+                        )
+                        save_ok = True
+                        break
+                    except Exception as se:
+                        last_save_err = se
+                        logger.warning(
+                            "checkpoint save failed; will retry if attempts remain",
+                            attempt=s_attempt,
+                            max_attempts=save_retries,
+                            error=str(se),
+                            exc_info=True,
+                        )
+                        if s_attempt < save_retries:
+                            time.sleep(min(5.0 * s_attempt, 30.0))
 
-                if config.ckpt.checkpoint_topk is not None:
+                if not save_ok:
+                    logger.error(
+                        "checkpoint save abandoned after retries; continuing training",
+                        error=str(last_save_err) if last_save_err else None,
+                    )
+                elif (
+                    rank == 0
+                    and getattr(config.ckpt, "validator_parity_precheck", True)
+                    and config.ckpt.checkpoint_path is not None
+                ):
+                    try:
+                        ok, reason = precheck_miner_checkpoint_validator_parity(
+                            checkpoint_dir=Path(ckpt_path),
+                            wallet=wallet,
+                            expert_group=config.task.exp.group_id,
+                            expert_group_assignment=expert_manager.expert_group_assignment,
+                        )
+                    except Exception as pe:
+                        ok, reason = False, f"precheck raised: {pe}"
+                        logger.error("validator parity precheck crashed", error=str(pe), exc_info=True)
+                    if not ok:
+                        shutil.rmtree(ckpt_path, ignore_errors=True)
+                        if get_nested_attr(config, "ckpt.continue_on_parity_precheck_failure", True):
+                            logger.error(
+                                "checkpoint failed validator parity precheck; discarded, continuing training",
+                                reason=reason,
+                            )
+                        else:
+                            raise RuntimeError(f"checkpoint failed validator parity precheck: {reason}")
+
+                if save_ok and config.ckpt.checkpoint_topk is not None:
                     ckpt_deleted = delete_old_checkpoints(config.ckpt.checkpoint_path, config.ckpt.checkpoint_topk)
                     if ckpt_deleted:
                         logger.info(f"Deleted old checkpoints: {ckpt_deleted}")
@@ -663,61 +885,171 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 logger.info("reached barrier, waiting for complete checkpoint saving")
                 # dist.barrier(device_ids=[rank])
 
-            # === reload model ===
+            # === reload model (poll validator checkpoint infrequently — was every step) ===
             if is_inner_optimizer_step:
-                logger.info("(5) Reload Model")
+                poll_iv = max(1, _perf_interval(config, "checkpoint_poll_interval", 4))
+                if inner_opt_step % poll_iv == 0:
+                    logger.debug("(5) validator checkpoint poll", inner_opt_step=inner_opt_step)
 
-                newest_checkpoint = select_best_checkpoint(
-                    primary_dir=config.ckpt.validator_checkpoint_path,
-                    secondary_dir=config.ckpt.checkpoint_path,
-                )
+                    newest_checkpoint = select_best_checkpoint(
+                        primary_dir=config.ckpt.validator_checkpoint_path,
+                        secondary_dir=config.ckpt.checkpoint_path,
+                    )
 
-                if current_model_meta is None or newest_checkpoint > current_model_meta:
-                    logger.info(
-                        "Should reload model",
-                        newest_checkpoint=newest_checkpoint,
-                        current_model_meta=current_model_meta,
-                    )
-                    # dist.barrier(device_ids=[rank])  # make sure everything is saved and everyone is ready to load
-                    logger.info("freeing cuda memory")
-                    free_cuda_models(models=[model], optimizers=[inner_optimizer], devices=[device])
-                    logger.info(
-                        "restarting model",
-                        current_model_meta=current_model_meta,
-                        largest_avail_model=select_best_checkpoint(
-                            primary_dir=config.ckpt.validator_checkpoint_path,
-                            secondary_dir=config.ckpt.checkpoint_path,
-                        ),
-                    )
-                    (
-                        model,
-                        inner_optimizer,
-                        inner_scaler,
-                        scheduler,
-                        expert_manager,
-                        train_dataloader,
-                        current_model_meta,
-                    ) = setup_training(config, rank, device, tokenizer, subtensor, wallet, current_model_meta)
-                else:
-                    logger.info(
-                        "No need to reload model",
-                        newest_checkpoint=newest_checkpoint,
-                        current_model_meta=current_model_meta,
-                    )
+                    if current_model_meta is None or newest_checkpoint > current_model_meta:
+                        logger.info(
+                            "Should reload model",
+                            newest_checkpoint=newest_checkpoint,
+                            current_model_meta=current_model_meta,
+                        )
+                        free_cuda_models(
+                            models=[model],
+                            optimizers=[inner_optimizer],
+                            devices=[device],
+                            reset_dynamo=_train_used_torch_compile(config),
+                        )
+                        model = None
+                        inner_optimizer = None
+                        gc.collect()
+                        if device.type == "cuda" and torch.cuda.is_available():
+                            with torch.cuda.device(device):
+                                torch.cuda.empty_cache()
+                                torch.cuda.synchronize()
+                        logger.info(
+                            "restarting model",
+                            current_model_meta=current_model_meta,
+                            largest_avail_model=select_best_checkpoint(
+                                primary_dir=config.ckpt.validator_checkpoint_path,
+                                secondary_dir=config.ckpt.checkpoint_path,
+                            ),
+                        )
+                        reload_attempts = max(1, int(_train_perf_attr(config, "reload_model_max_attempts", 5)))
+                        reload_sleep = float(_train_perf_attr(config, "reload_model_retry_sleep_sec", 15.0))
+                        reload_ok = False
+                        last_reload_exc: BaseException | None = None
+                        for r_attempt in range(1, reload_attempts + 1):
+                            try:
+                                (
+                                    model,
+                                    inner_optimizer,
+                                    inner_scaler,
+                                    scheduler,
+                                    expert_manager,
+                                    train_dataloader,
+                                    eval_dataloader,
+                                    current_model_meta,
+                                ) = setup_training(
+                                    config, rank, device, tokenizer, subtensor, wallet, current_model_meta
+                                )
+                                reload_ok = True
+                                break
+                            except Exception as re:
+                                last_reload_exc = re
+                                logger.error(
+                                    "setup_training after validator reload failed",
+                                    attempt=r_attempt,
+                                    max_attempts=reload_attempts,
+                                    error=str(re),
+                                    exc_info=True,
+                                )
+                                gc.collect()
+                                if device.type == "cuda" and torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                                if r_attempt < reload_attempts:
+                                    time.sleep(reload_sleep)
+                        if not reload_ok:
+                            logger.error(
+                                "validator checkpoint reload exhausted attempts",
+                                error=str(last_reload_exc) if last_reload_exc else None,
+                            )
+                            if _train_perf_attr(config, "restart_worker_after_reload_failure", True):
+                                poller.stop()
+                                metric_logger.close()
+                                try:
+                                    free_cuda_models(
+                                        models=[eval_rref],
+                                        devices=[device],
+                                        reset_dynamo=_train_used_torch_compile(config),
+                                    )
+                                except Exception:
+                                    pass
+                                gc.collect()
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                                wait_till(config, phase_name=PhaseNames.distribute)
+                                time.sleep(15)
+                                return train_worker(rank, world_size, config)
+                            if last_reload_exc is not None:
+                                raise last_reload_exc
+                            raise RuntimeError("validator checkpoint reload failed")
+                        inner_optimizer.zero_grad()
+                    else:
+                        logger.debug(
+                            "No need to reload model",
+                            newest_checkpoint=newest_checkpoint,
+                            current_model_meta=current_model_meta,
+                        )
 
             # === Clean up ===
             if is_inner_optimizer_step:
-                logger.info("(6) Clean up")
+                logger.debug("(6) Clean up")
                 loss_batch = torch.tensor(0, dtype=torch.float32, device=device)
                 aux_loss_batch = torch.tensor(0, dtype=torch.float32, device=device)
-                gc.collect()
-                torch.cuda.empty_cache()
+                _maybe_aggressive_memory_cleanup(device, config)
                 logger.info("Clean up completed")
 
         logger.info("used up train dataloader, rebuilding for next epoch")
-        train_dataloader = get_dataloader(
-            config, rank=rank, world_size=config.task.exp.data.world_size, tokenizer=tokenizer
-        )
+        dl_retries = max(1, int(_train_perf_attr(config, "train_dataloader_rebuild_retries", 5)))
+        dl_sleep = float(_train_perf_attr(config, "train_dataloader_rebuild_sleep_sec", 10.0))
+        dl_ok = False
+        last_dl_err: BaseException | None = None
+        for d_attempt in range(1, dl_retries + 1):
+            try:
+                train_dataloader = get_dataloader(
+                    config, rank=rank, world_size=config.task.exp.data.world_size, tokenizer=tokenizer
+                )
+                eval_dataloader = get_dataloader(
+                    config,
+                    rank=rank,
+                    world_size=config.task.exp.data.world_size,
+                    tokenizer=tokenizer,
+                    train=False,
+                )
+                dl_ok = True
+                break
+            except Exception as de:
+                last_dl_err = de
+                logger.warning(
+                    "train dataloader rebuild failed",
+                    attempt=d_attempt,
+                    max_attempts=dl_retries,
+                    error=str(de),
+                    exc_info=True,
+                )
+                if d_attempt < dl_retries:
+                    time.sleep(dl_sleep)
+        if not dl_ok:
+            logger.error(
+                "train dataloader rebuild exhausted; restarting worker",
+                error=str(last_dl_err) if last_dl_err else None,
+            )
+            poller.stop()
+            metric_logger.close()
+            try:
+                free_cuda_models(
+                    models=[model, eval_rref],
+                    optimizers=[inner_optimizer],
+                    devices=[device],
+                    reset_dynamo=_train_used_torch_compile(config),
+                )
+            except Exception:
+                pass
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            wait_till(config, phase_name=PhaseNames.distribute)
+            time.sleep(15)
+            return train_worker(rank, world_size, config)
 
     except KeyboardInterrupt:
         logger.warning("KeyboardInterrupt received, shutting down miner loop")
@@ -756,6 +1088,55 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
             free_cuda_models([model, eval_rref])
             torch.cuda.empty_cache()
             gc.collect()
+            wait_till(config, phase_name=PhaseNames.distribute)
+            time.sleep(15)
+            return train_worker(rank, world_size, config)
+
+        if _is_cuda_oom_error(e) and _train_perf_attr(config, "recover_cuda_oom_with_worker_restart", True):
+            logger.error(
+                "CUDA out-of-memory in training loop; clearing cache and restarting worker",
+                exc_info=True,
+            )
+            poller.stop()
+            metric_logger.close()
+            try:
+                free_cuda_models(
+                    models=[model, eval_rref],
+                    optimizers=[inner_optimizer],
+                    devices=[device],
+                    reset_dynamo=_train_used_torch_compile(config),
+                )
+            except Exception:
+                pass
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            wait_till(config, phase_name=PhaseNames.distribute)
+            time.sleep(15)
+            return train_worker(rank, world_size, config)
+
+        if _train_perf_attr(config, "restart_worker_on_unhandled_training_error", True) and not isinstance(
+            e, FloatingPointError
+        ):
+            logger.error(
+                "Unhandled error in training loop; restarting worker after distribute wait",
+                error=str(e),
+                exc_info=True,
+            )
+            poller.stop()
+            metric_logger.close()
+            try:
+                free_cuda_models(
+                    models=[model, eval_rref],
+                    optimizers=[inner_optimizer],
+                    devices=[device],
+                    reset_dynamo=_train_used_torch_compile(config),
+                )
+            except Exception:
+                pass
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             wait_till(config, phase_name=PhaseNames.distribute)
             time.sleep(15)
             return train_worker(rank, world_size, config)

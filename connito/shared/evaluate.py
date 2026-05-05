@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import gc
+from contextlib import nullcontext
 
 import torch
 from torch import nn
@@ -20,6 +20,7 @@ def evaluate_model(
     device: torch.device,
     max_eval_batches: int | None = 50,
     rank: int | None = None,
+    model_precision: str | None = None,
 ) -> dict[str, float]:
     """
     Run a lightweight eval pass and return scalar metrics.
@@ -36,6 +37,10 @@ def evaluate_model(
         Device to run evaluation on.
     max_eval_batches : Optional[int]
         Optional cap on the number of batches to evaluate.
+    model_precision : Optional[str]
+        ``model.precision`` from config (``fp16-mixed``, ``bf16-mixed``, etc.).
+        When set, eval autocast matches training. When ``None`` (validator /
+        legacy), uses BF16 on CUDA if supported else FP16.
 
     Returns
     -------
@@ -46,18 +51,43 @@ def evaluate_model(
     model.eval()
     loss_sum: float = 0.0
     aux_loss_sum: float = 0.0
-    with torch.no_grad():
+    non_blocking = device.type == "cuda"
+    batch_step = -1
+    with torch.inference_mode():
         for batch_step, batch in enumerate(iterable=eval_dataloader):
             device_batch = {}
             for key in batch.keys():
-                device_batch[key] = batch[key].to(model.device)
+                device_batch[key] = batch[key].to(device, non_blocking=non_blocking)
 
             if device_batch.get("attention_mask") is None and "input_ids" in device_batch:
                 device_batch["attention_mask"] = torch.ones_like(device_batch["input_ids"])
 
             autocast_device = "cuda" if device.type == "cuda" else "cpu"
-            eval_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
-            with torch.amp.autocast(autocast_device, dtype=eval_dtype):
+            use_amp: bool
+            eval_dtype: torch.dtype
+            if model_precision is None:
+                use_amp = device.type == "cuda"
+                eval_dtype = (
+                    torch.bfloat16
+                    if use_amp and torch.cuda.is_bf16_supported()
+                    else torch.float16
+                )
+            elif model_precision == "bf16-mixed":
+                use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
+                eval_dtype = torch.bfloat16 if use_amp else torch.float16
+            elif model_precision == "fp16-mixed":
+                use_amp = device.type == "cuda"
+                eval_dtype = torch.float16
+            else:
+                use_amp = False
+                eval_dtype = torch.float32
+
+            amp_ctx = (
+                torch.amp.autocast(autocast_device, dtype=eval_dtype)
+                if use_amp
+                else nullcontext()
+            )
+            with amp_ctx:
                 outputs = model(**device_batch)
 
                 if not torch.isnan(outputs.loss):
@@ -70,7 +100,6 @@ def evaluate_model(
                 )
 
             del device_batch, outputs
-            gc.collect()
 
             if max_eval_batches is not None and batch_step >= max_eval_batches:
                 break
@@ -83,6 +112,6 @@ def evaluate_model(
             step=step,
         )
     
-    # Avoid zero division if dataloader was empty or evaluated only 1 batch (batch_step is 0-indexed)
-    total_batches = batch_step + 1 if batch_step is not None else 1
+    # Avoid zero division if dataloader was empty (batch_step stays -1)
+    total_batches = max(1, batch_step + 1)
     return {"val_loss": (loss_sum - aux_loss_sum) / total_batches, "val_aux_loss": aux_loss_sum / total_batches}

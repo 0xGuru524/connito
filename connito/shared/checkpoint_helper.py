@@ -681,10 +681,11 @@ def load_checkpoint(
         inner_optimizer.param_groups[0]["lr"] = scheduler.get_last_lr()[0]
 
         # Push optimizer tensors to the same device as the model
-        for st in outer_optimizer.state.values():
-            for k, v in st.items():
-                if torch.is_tensor(v):
-                    st[k] = v.to(device)
+        if inner_optimizer is not None:
+            for st in inner_optimizer.state.values():
+                for k, v in st.items():
+                    if torch.is_tensor(v):
+                        st[k] = v.to(device)
 
     if inner_scaler is not None:
         inner_scaler.load_state_dict(global_state_dict["inner_scaler_state_dict"])

@@ -1,5 +1,7 @@
+import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from pathlib import Path
 from queue import Queue
 from threading import Lock, Thread
 
@@ -24,12 +26,13 @@ from connito.shared.checkpoints import (
 from connito.shared.expert_manager import ExpertManager
 from connito.shared.config import MinerConfig, parse_args
 from connito.shared.chain import setup_chain_worker
-from connito.shared.cycle import PhaseResponse, check_phase_expired, wait_till
+from connito.shared.cycle import PhaseResponse, check_phase_expired, get_phase_from_api, wait_till
 from connito.shared.hf_distribute import (
     get_hf_upload_readiness,
     resolve_hf_repo_ids,
     upload_checkpoint_to_hf,
 )
+from connito.shared.miner_version_gate import relabel_miner_latest_checkpoint_if_out_of_range
 from connito.shared.model import fetch_model_from_chain_validator
 from connito.sn_owner.cycle import PhaseNames
 
@@ -68,6 +71,25 @@ class FileNotReadyError(RuntimeError):
     pass
 
 
+def _miner_io_cycle_phase_index(phase_name: str) -> int | None:
+    """Index into the subnet cycle order (must match ``PhaseManager.init_phases``)."""
+    order = (
+        PhaseNames.distribute,
+        PhaseNames.train,
+        PhaseNames.miner_commit_1,
+        PhaseNames.miner_commit_2,
+        PhaseNames.submission,
+        PhaseNames.validate,
+        PhaseNames.merge,
+        PhaseNames.validator_commit_1,
+        PhaseNames.validator_commit_2,
+    )
+    try:
+        return order.index(phase_name)
+    except ValueError:
+        return None
+
+
 # --- Scheduler service ---
 def scheduler_service(
     config,
@@ -77,22 +99,77 @@ def scheduler_service(
 ):
     """
     Periodically checks whether to start download/commit phases and enqueues jobs.
-    """
-    while True:
-        # --------- DOWNLOAD SCHEDULING ---------
-        phase_response = wait_till(config, phase_name=PhaseNames.distribute, poll_fallback_block=poll_fallback_block)
-        download_queue.put(Job(job_type=JobType.DOWNLOAD, phase_response=phase_response))
 
-        # --------- COMISSION SCHEDULING ---------
-        phase_response = wait_till(
-            config, phase_name=PhaseNames.miner_commit_1, poll_fallback_block=poll_fallback_block
-        )
-        commit_queue.put(
-            Job(
-                job_type=JobType.COMMIT,
-                phase_response=phase_response,
+    On restart, reads the current phase from the owner API and avoids waiting
+    for the *next* Distribute when this cycle's download already happened
+    (e.g. during Train). If already inside Distribute or MinerCommit1, enqueues
+    immediately with the current ``PhaseResponse`` instead of sleeping until
+    the next occurrence.
+    """
+    dist_i = _miner_io_cycle_phase_index(PhaseNames.distribute)
+    mc1_i = _miner_io_cycle_phase_index(PhaseNames.miner_commit_1)
+    assert dist_i is not None and mc1_i is not None
+
+    while True:
+        try:
+            # --------- DOWNLOAD SCHEDULING ---------
+            pr = get_phase_from_api(config)
+            cur = _miner_io_cycle_phase_index(pr.phase_name) if pr is not None else None
+            download_resolved = False
+
+            if pr is not None and cur is not None:
+                if cur == dist_i:
+                    logger.info(
+                        "miner_io scheduler: already in Distribute — enqueue download now",
+                        phase_name=pr.phase_name,
+                        block=pr.block,
+                    )
+                    download_queue.put(Job(job_type=JobType.DOWNLOAD, phase_response=pr))
+                    download_resolved = True
+                elif dist_i < cur:
+                    # Train, commit phases, or later: Distribute for this cycle already
+                    # passed — do not wait for the *next* Distribute (avoids redundant
+                    # resync on miner_io restart mid-cycle).
+                    logger.info(
+                        "miner_io scheduler: past Distribute for this cycle (%s) — skip download this iteration",
+                        pr.phase_name,
+                        block=pr.block,
+                    )
+                    download_resolved = True
+
+            if not download_resolved:
+                phase_response = wait_till(
+                    config, phase_name=PhaseNames.distribute, poll_fallback_block=poll_fallback_block
+                )
+                download_queue.put(Job(job_type=JobType.DOWNLOAD, phase_response=phase_response))
+
+            # --------- COMMIT SCHEDULING ---------
+            pr_c = get_phase_from_api(config)
+            cur_c = _miner_io_cycle_phase_index(pr_c.phase_name) if pr_c is not None else None
+            if pr_c is not None and cur_c == mc1_i:
+                logger.info(
+                    "miner_io scheduler: already in MinerCommit1 — enqueue commit now",
+                    phase_name=pr_c.phase_name,
+                    block=pr_c.block,
+                )
+                commit_queue.put(Job(job_type=JobType.COMMIT, phase_response=pr_c))
+            else:
+                phase_response = wait_till(
+                    config, phase_name=PhaseNames.miner_commit_1, poll_fallback_block=poll_fallback_block
+                )
+                commit_queue.put(
+                    Job(
+                        job_type=JobType.COMMIT,
+                        phase_response=phase_response,
+                    )
+                )
+        except Exception as e:
+            logger.error(
+                "scheduler_service: transient error; backing off and retrying",
+                error=str(e),
+                exc_info=True,
             )
-        )
+            time.sleep(30.0)
 
 
 # --- Workers ---
@@ -154,11 +231,20 @@ def download_worker(
             )
 
             with shared_state.lock:
-                shared_state.current_model_version = current_model_meta.global_ver
-                shared_state.current_model_hash = current_model_meta.model_hash
+                if current_model_meta is not None:
+                    shared_state.current_model_version = current_model_meta.global_ver
+                    shared_state.current_model_hash = current_model_meta.model_hash or current_model_hash
 
         except FileNotReadyError as e:
             logger.info(f"<{PhaseNames.distribute}>: {e}")
+            try:
+                relabel_miner_latest_checkpoint_if_out_of_range(config)
+            except Exception as re:
+                logger.warning(
+                    "global_ver relabel after download skip failed",
+                    error=str(re),
+                    exc_info=True,
+                )
 
         except Exception as e:
             logger.error(f"<{PhaseNames.distribute}> Error while handling job", error=str(e), exc_info=True)
@@ -174,15 +260,30 @@ def _prepare_checkpoint_for_commit(
     config,
     wallet,
     shared_state: SharedState,
+    expert_manager: ExpertManager | None = None,
 ) -> ModelCheckpoint:
     """Pick the latest local checkpoint, sign it, and publish the path to
     shared state.
     """
+    relabel_miner_latest_checkpoint_if_out_of_range(config)
+
     latest_checkpoint = select_best_checkpoint(
         primary_dir=config.ckpt.checkpoint_path, resume=config.ckpt.resume_from_ckpt
     )
     if latest_checkpoint is None or latest_checkpoint.path is None:
         raise FileNotReadyError("Not checkpoint found, skip commit.")
+
+    if expert_manager is not None and getattr(config.ckpt, "validator_parity_precheck", True):
+        from connito.miner.submission_precheck import precheck_miner_checkpoint_validator_parity
+
+        ok, reason = precheck_miner_checkpoint_validator_parity(
+            checkpoint_dir=Path(latest_checkpoint.path),
+            wallet=wallet,
+            expert_group=config.task.exp.group_id,
+            expert_group_assignment=expert_manager.expert_group_assignment,
+        )
+        if not ok:
+            raise FileNotReadyError(f"validator parity precheck failed: {reason}")
 
     latest_checkpoint.expert_group = config.task.exp.group_id
     latest_checkpoint.sign_hash(wallet=wallet)
@@ -316,6 +417,7 @@ def commit_worker(
     commit_queue: Queue,
     wallet,
     shared_state: SharedState,
+    expert_manager: ExpertManager,
     subtensor=None,
 ):
     """Consume COMMIT jobs. For each cycle: sign+publish the checkpoint hash
@@ -331,7 +433,9 @@ def commit_worker(
             logger.info(f"<{PhaseNames.miner_commit_1}> shutdown signal received.")
             return
         try:
-            latest_checkpoint = _prepare_checkpoint_for_commit(config, wallet, shared_state)
+            latest_checkpoint = _prepare_checkpoint_for_commit(
+                config, wallet, shared_state, expert_manager=expert_manager
+            )
             _commit_signed_model_hash(config, wallet, subtensor, latest_checkpoint)
             check_phase_expired(subtensor, job.phase_response)
 
@@ -375,7 +479,7 @@ def run_system(config, wallet, expert_manager, current_model_version: int = 0, c
     )
     commit_thread = Thread(
         target=commit_worker,
-        args=(config, commit_queue, wallet, shared_state, subtensor),
+        args=(config, commit_queue, wallet, shared_state, expert_manager, subtensor),
         daemon=False,
     )
 

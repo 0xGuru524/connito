@@ -4,6 +4,7 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
+import torch
 from datasets import load_dataset, interleave_datasets, Features, Value
 from datasets.distributed import split_dataset_by_node
 from torch.utils.data import IterableDataset as TorchIterableDataset
@@ -30,11 +31,18 @@ class DefaultStreamingTorchDataset(TorchIterableDataset):
     Thin adapter to wrap a Hugging Face streaming (Iterable) dataset so it yields
     tokenized dicts ready for a collator.
 
-    This is useful when you want to keep the tokenization logic explicit and
-    avoid relying on `IterableDataset.map(...)` behaviors.
+    Tokenizes **in micro-batches** via the HF fast tokenizer path (amortizes Python
+    overhead vs one-example-at-a-time). Intended for ``num_workers=0`` streaming
+    (multiple workers would each re-consume the stream).
     """
 
-    def __init__(self, hf_iterable, tokenizer: PreTrainedTokenizerBase, seq_length: int):
+    def __init__(
+        self,
+        hf_iterable,
+        tokenizer: PreTrainedTokenizerBase,
+        seq_length: int,
+        tokenize_batch_size: int = 32,
+    ):
         """
         Parameters
         ----------
@@ -44,19 +52,37 @@ class DefaultStreamingTorchDataset(TorchIterableDataset):
             HF tokenizer to use for tokenization.
         seq_length : int
             Max sequence length for truncation/padding.
+        tokenize_batch_size : int
+            Number of raw texts to pass to ``tokenizer.__call__(...)`` at once.
         """
         self.hf_iterable = hf_iterable
         self.tokenizer = tokenizer
         self.seq_length = seq_length
+        self.tokenize_batch_size = max(1, int(tokenize_batch_size))
 
     def __iter__(self):
-        format_example = partial(self.tokenize_and_format, tokenizer=self.tokenizer, sequence_length=self.seq_length)
-
-        # Explicit per-example iteration avoids surprises with HF's streaming `map` api (which
-        # can leave original string columns attached when `column_names` is missing), ensuring
-        # we only yield the tokenized dict expected by the collator.
+        buf: list[str] = []
+        tb = self.tokenize_batch_size
         for example in self.hf_iterable:
-            yield format_example(example)
+            buf.append(str(example.get("text", "")))
+            if len(buf) >= tb:
+                yield from self._yield_tokenized_batch(buf)
+                buf.clear()
+        if buf:
+            yield from self._yield_tokenized_batch(buf)
+
+    def _yield_tokenized_batch(self, texts: list[str]):
+        enc = self.tokenizer(
+            texts,
+            truncation=True,
+            max_length=self.seq_length,
+            padding="max_length",
+            return_attention_mask=True,
+        )
+        keys = list(enc.keys())
+        n = len(texts)
+        for i in range(n):
+            yield {k: enc[k][i] for k in keys}
 
     @staticmethod
     def tokenize_and_format(
@@ -227,11 +253,20 @@ class DefaultStreamingTorchDataset(TorchIterableDataset):
                 logger.warning(f"Falling back to unsharded split due to split_dataset_by_node error: {e}")
 
         # Tokenize on-the-fly via adapter (safer for streaming than heavy .map chains).
-        tokenized_stream = cls(
-            hf_iterable=split,
-            tokenizer=tokenizer,
-            seq_length=config.task.exp.data.sequence_length,
-        )
+        tb = max(1, int(getattr(config.task.exp.data, "tokenize_batch_size", 32)))
+        if cls is DefaultStreamingTorchDataset:
+            tokenized_stream = cls(
+                hf_iterable=split,
+                tokenizer=tokenizer,
+                seq_length=config.task.exp.data.sequence_length,
+                tokenize_batch_size=tb,
+            )
+        else:
+            tokenized_stream = cls(
+                hf_iterable=split,
+                tokenizer=tokenizer,
+                seq_length=config.task.exp.data.sequence_length,
+            )
 
         return tokenized_stream
 
@@ -303,14 +338,34 @@ def get_dataloader(
         data_collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
 
     # Build loader
-    num_workers = int(getattr(config.task.exp.data, "num_workers", 1))
+    data_cfg = config.task.exp.data
+    num_workers = int(getattr(data_cfg, "num_workers", 0))
     if num_workers < 0:
         num_workers = 0
+    if num_workers > 0:
+        logger.warning(
+            "DataLoader num_workers > 0 with streaming IterableDataset: each worker may duplicate "
+            "network reads. Prefer num_workers=0 and increase data.tokenize_batch_size.",
+            num_workers=num_workers,
+        )
+
+    pin_memory = bool(getattr(data_cfg, "pin_memory", True)) and torch.cuda.is_available()
+    persistent_workers = bool(getattr(data_cfg, "persistent_workers", True)) and num_workers > 0
+    prefetch = int(getattr(data_cfg, "prefetch_factor", 4)) if num_workers > 0 else None
+
+    loader_kw: dict = {
+        "collate_fn": data_collator,
+        "batch_size": data_cfg.per_device_train_batch_size,
+        "num_workers": num_workers,
+        "pin_memory": pin_memory,
+    }
+    if persistent_workers:
+        loader_kw["persistent_workers"] = True
+    if prefetch is not None and prefetch > 0:
+        loader_kw["prefetch_factor"] = prefetch
 
     loader = StatefulDataLoader(
-        tokenised_dataset,  # split
-        collate_fn=data_collator,
-        batch_size=config.task.exp.data.per_device_train_batch_size,
-        num_workers=num_workers,
+        tokenised_dataset,
+        **loader_kw,
     )
     return loader

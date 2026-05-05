@@ -16,7 +16,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from connito.shared.app_logging import structlog
 from connito.shared.checkpoint_helper import compile_full_state_dict_from_path
-from connito.shared.expert_manager import get_layer_expert_id
 from connito.shared.helper import get_model_hash, parse_dynamic_filename
 from connito.shared.schema import sign_message, verify_message
 
@@ -36,8 +35,9 @@ from connito.shared.chain import (
 )
 from connito.shared.expert_manager import (
     ExpertManager,
+    ExpertAssignments,
+    LayerAssignments,
     get_layer_expert_id,
-    ExpertAssignments
 )
 
 logger = structlog.get_logger(__name__)
@@ -194,6 +194,21 @@ class ModelCheckpoint(BaseModel):
 
         return self.signature_verified
 
+    def _lookup_allowed_layers(self, expert_group_assignment: ExpertAssignments) -> LayerAssignments:
+        """Resolve assignment for this checkpoint's ``expert_group`` (int/str tolerant)."""
+        eg = self.expert_group
+        if eg is None:
+            return {}
+        if eg in expert_group_assignment:
+            return expert_group_assignment[eg]
+        try:
+            eg_int = int(eg)
+        except (TypeError, ValueError):
+            eg_int = None
+        if eg_int is not None and eg_int in expert_group_assignment:
+            return expert_group_assignment[eg_int]
+        return {}
+
     def _verify_expert_group(self, state_dict: dict | None, expert_group_assignment: ExpertAssignments) -> bool:
         if not self.expert_group_check_required:
             self.expert_group_verified = True
@@ -212,20 +227,41 @@ class ModelCheckpoint(BaseModel):
             self.expert_group_verified = False
             return self.expert_group_verified
 
-        allowed_layers = expert_group_assignment.get(self.expert_group, {})
+        allowed_layers = self._lookup_allowed_layers(expert_group_assignment)
+        if not allowed_layers:
+            logger.warning(
+                "expert group verification failed: no layer assignment for expert_group "
+                "(check miner/validator task.exp.group_id vs expert_groups/*.yaml)",
+                expert_group=self.expert_group,
+                known_groups_sample=sorted(expert_group_assignment.keys())[:32],
+                hotkey=self.hotkey,
+            )
+            self.expert_group_verified = False
+            return self.expert_group_verified
+
         routed_expert_key_count = 0
         for name, tensor in state_dict.items():
-            # Check for non-finite weights (NaN, Inf)
+            layer_id, expert_id = get_layer_expert_id(name)
+            is_routed_expert = layer_id is not None and expert_id is not None
+
+            # Non-finite weights: fail for any floating tensor in the shard (expert or stray).
             if torch.is_tensor(tensor) and torch.is_floating_point(tensor) and not torch.isfinite(tensor).all():
                 non_finite_count = (~torch.isfinite(tensor)).sum().item()
-                logger.warning("expert group verification failed: non-finite weights detected", key=name, non_finite_count=non_finite_count, total_elements=tensor.numel())
+                logger.warning(
+                    "expert group verification failed: non-finite weights detected",
+                    key=name,
+                    non_finite_count=non_finite_count,
+                    total_elements=tensor.numel(),
+                    is_routed_expert=is_routed_expert,
+                )
                 self.expert_group_verified = False
                 return self.expert_group_verified
 
-            layer_id, expert_id = get_layer_expert_id(name)
-            if layer_id is None or expert_id is None:
-                self.expert_group_verified = False
-                return self.expert_group_verified
+            # Only routed MoE expert tensors participate in ownership checks.
+            # Shards may include unrelated keys or naming variants; rejecting those
+            # caused false "expert_group_or_nan" pre-check failures.
+            if not is_routed_expert:
+                continue
 
             routed_expert_key_count += 1
 

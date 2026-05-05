@@ -74,7 +74,8 @@ RUN pip install --no-deps -e .
 RUN mkdir -p /data/checkpoints /data/expert_groups /data/wandb /data/logs \
     && mkdir -p /root/.bittensor/wallets
 
-ENV CHECKPOINTS_DIR=/data/checkpoints \
+ENV CONNITO_ROOT=/data \
+    CHECKPOINTS_DIR=/data/checkpoints \
     EXPERT_GROUPS_DIR=/data/expert_groups \
     WANDB_DIR=/data/wandb
 

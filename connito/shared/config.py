@@ -26,13 +26,11 @@ logger = structlog.get_logger(__name__)
 # ---------------------------
 # Utilities
 # ---------------------------
-def is_running_in_docker() -> bool:
-    """Return True if we are inside a Docker container."""
-    return Path("/.dockerenv").exists()
-
-
 def find_project_root(start: Path | None = None) -> Path:
     """Walk up until we see a repo/config marker."""
+    env_root = os.environ.get("CONNITO_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
     start = (start or Path(".")).expanduser().resolve(strict=True)
     markers = (".git", "pyproject.toml", "requirements.txt")
     for p in (start, *start.parents):
@@ -225,6 +223,15 @@ class DataCfg(BaseConfig):
     rank: int = 1
     dataset_class: str | None = None
     vali_fraction: float = 0.1
+    # Streaming HF: each DataLoader worker would re-read the shard — keep 0 unless
+    # you use a custom dataset with true per-worker splitting. Throughput comes from
+    # ``tokenize_batch_size`` + pin_memory on the main process.
+    num_workers: int = 0
+    pin_memory: bool = True
+    persistent_workers: bool = True
+    prefetch_factor: PositiveInt = 4
+    # Batch HF tokenization in the dataset iterator (major CPU win vs one row at a time).
+    tokenize_batch_size: PositiveInt = 32
 
     @model_validator(mode="after")
     def _validate_dataset_sources(self):
@@ -273,6 +280,50 @@ class ParallelismCfg(BaseConfig):
             return 0
 
 
+class MinerTrainPerfCfg(BaseConfig):
+    """Throughput-oriented defaults for the miner training loop.
+
+    `autograd_detect_anomaly` is expensive; enable only when debugging NaNs.
+    `aggressive_cuda_memory_cleanup` restores the legacy per-step ``gc`` /
+    ``empty_cache`` behavior if you hit fragmentation on small GPUs.
+
+    Interval fields use inner-optimizer step counters. ``0`` means \"never\" for
+    logging-style intervals. ``checkpoint_poll_interval`` is clamped to at least 1.
+    """
+
+    autograd_detect_anomaly: bool = False
+    aggressive_cuda_memory_cleanup: bool = False
+    # Matmul / conv heuristics (fixed seq length → cudnn benchmark is usually a win).
+    allow_tf32: bool = True
+    cudnn_benchmark: bool = True
+    # Throttle expensive logging / host sync work.
+    inner_step_log_interval: int = 100
+    optimizer_log_interval: int = 25
+    checkpoint_poll_interval: int = 4
+    model_hash_log_interval: int = 0
+    local_eval_max_batches: int = 32
+    # ``get_status`` / light metric logs: at least this many inner steps between runs.
+    status_log_interval: int = 200
+    # Experimental: ``torch.compile`` (MoE-safe defaults: dynamic=True). Disable on failure.
+    torch_compile: bool = False
+    torch_compile_mode: str = "default"
+    torch_compile_dynamic: bool = True
+    # Hint for matmuls (Ampere+); pairs with allow_tf32.
+    matmul_precision: Literal["highest", "high", "medium"] = "high"
+    # Prefer Flash / memory-efficient SDP when PyTorch exposes the toggles (Transformer backends).
+    prefer_flash_sdp: bool = True
+    # --- Long-run stability (miner train_worker) ---
+    reload_model_max_attempts: PositiveInt = 5
+    reload_model_retry_sleep_sec: PositiveFloat = 15.0
+    restart_worker_after_reload_failure: bool = True
+    recover_cuda_oom_with_worker_restart: bool = True
+    train_dataloader_rebuild_retries: PositiveInt = 5
+    train_dataloader_rebuild_sleep_sec: PositiveFloat = 10.0
+    # When True, uncaught exceptions in the step loop trigger a full worker restart
+    # (after distribute wait) instead of exiting the process.
+    restart_worker_on_unhandled_training_error: bool = True
+
+
 class ScheduleCfg(BaseConfig):
     _LOCKED_FIELDS: ClassVar[frozenset[str]] = frozenset({"total_steps"})
     warmup_steps: int = 0
@@ -288,6 +339,15 @@ class CheckpointCfg(BaseConfig):
     full_validation_interval: PositiveInt | None = None
     checkpoint_topk: PositiveInt = 2
     validator_checkpoint_path: Path = Path("validator_checkpoint")
+    # After save / before commit: run ``ChainCheckpoint.validate`` locally (hash, signature, expert shard).
+    validator_parity_precheck: bool = True
+    # If the best local checkpoint dirname encodes a ``global_ver`` outside the owner API window,
+    # rename that directory so chain ``filter_checkpoints`` accepts the commit.
+    auto_relabel_global_ver_to_allowed_range: bool = True
+    # If parity precheck fails after save: drop checkpoint and keep training (recommended for 24/7).
+    continue_on_parity_precheck_failure: bool = True
+    # Retries for disk / transient errors around ``save_checkpoint``.
+    checkpoint_save_retries: PositiveInt = 2
     # Legacy compatibility knob. Miner checkpoint downloads pull from HF only,
     # but older configs may still include this field.
     download_concurrency: PositiveInt = 4
@@ -418,14 +478,8 @@ class WorkerConfig(BaseConfig):
         # Fill keys (best-effort)
         self._fill_wallet_data()
 
-        # When running inside Docker, override root to container mount points.
-        # The compose file mounts: repo root → /data, expert_groups → /app/expert_groups.
-        if is_running_in_docker():
-            self.run.root_path = Path("/data")
-            self.task.base_path = Path("/app/expert_groups")
-            logger.info("Docker detected — root_path set to /data")
-
-        # Derive paths
+        # Derive paths (run.root_path defaults via RunCfg → find_project_root, which
+        # honors CONNITO_ROOT; validator image sets CONNITO_ROOT=/data in Dockerfile).
         self._refresh_paths()
 
         # Load per-task overrides
@@ -462,8 +516,9 @@ class WorkerConfig(BaseConfig):
         self.log.base_metric_path = base_metric
         self.log.metric_path = base_metric / f"{self.run.run_name}.csv"
 
-        # task paths
-        self.task.base_path = root / self.task.base_path
+        # task paths — relative base_path is under root_path; absolute overrides (rare)
+        bp = Path(self.task.base_path)
+        self.task.base_path = bp if bp.is_absolute() else root / bp
         self.task.path = self.task.base_path / self.task.expert_group_name
 
         # optional ckpt sub-paths — always from class default + base_ckpt
@@ -769,6 +824,7 @@ class WorkerConfig(BaseConfig):
 class MinerConfig(WorkerConfig):
     role: str = "miner"
     local_par: ParallelismCfg = Field(default_factory=ParallelismCfg)
+    train_perf: MinerTrainPerfCfg = Field(default_factory=MinerTrainPerfCfg)
 
     @model_validator(mode="after")
     def _derive_all(self):
