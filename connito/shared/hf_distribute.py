@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import os
+
+# Read by ``huggingface_hub`` at import time; keeps shared logs readable when not set.
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+
 from functools import lru_cache
 from pathlib import Path
 

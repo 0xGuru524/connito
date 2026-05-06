@@ -3,14 +3,6 @@ from __future__ import annotations
 from contextlib import nullcontext
 
 import torch
-
-# Eval uses a different KV-cache / attention path than training; Dynamo on a
-# compiled model would otherwise hit recompile_limit (see torch._dynamo warnings).
-try:
-    _dynamo_eval_ctx = torch._dynamo.disable
-except AttributeError:  # very old torch
-    def _dynamo_eval_ctx():  # type: ignore[misc]
-        return nullcontext()
 from torch import nn
 from tqdm import tqdm
 
@@ -19,6 +11,17 @@ from connito.shared.app_logging import structlog
 logger = structlog.getLogger(__name__)
 
 tqdm(disable=True, total=0)
+
+
+def _eager_module_for_eval(model: nn.Module) -> nn.Module:
+    """``torch.compile`` wraps the model in ``OptimizedModule`` with ``_orig_mod``.
+
+    Running eval on ``_orig_mod`` avoids Dynamo (no ``torch._dynamo.disable()``
+    context, which conflicts with compile in recent PyTorch) and avoids eval/train
+    KV-cache guard recompiles on the compiled graph.
+    """
+    inner = getattr(model, "_orig_mod", None)
+    return inner if isinstance(inner, nn.Module) else model
 
 
 def evaluate_model(
@@ -57,11 +60,12 @@ def evaluate_model(
     """
     model.to(device)
     model.eval()
+    fwd = _eager_module_for_eval(model)
     loss_sum: float = 0.0
     aux_loss_sum: float = 0.0
     non_blocking = device.type == "cuda"
     batch_step = -1
-    with torch.inference_mode(), _dynamo_eval_ctx():
+    with torch.inference_mode():
         for batch_step, batch in enumerate(iterable=eval_dataloader):
             device_batch = {}
             for key in batch.keys():
@@ -96,7 +100,7 @@ def evaluate_model(
                 else nullcontext()
             )
             with amp_ctx:
-                outputs = model(**device_batch)
+                outputs = fwd(**device_batch)
 
                 if not torch.isnan(outputs.loss):
                     loss_sum += float(outputs.loss.item())
@@ -119,7 +123,7 @@ def evaluate_model(
             batches=batch_step,
             step=step,
         )
-    
+
     # Avoid zero division if dataloader was empty (batch_step stays -1)
     total_batches = max(1, batch_step + 1)
     return {"val_loss": (loss_sum - aux_loss_sum) / total_batches, "val_aux_loss": aux_loss_sum / total_batches}

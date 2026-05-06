@@ -33,7 +33,13 @@ from connito.miner.submission_precheck import precheck_miner_checkpoint_validato
 from connito.miner.train_helper import free_cuda_models, get_status
 from connito.shared.app_logging import configure_logging, structlog
 from connito.shared.chain import setup_chain_worker
-from connito.shared.cycle import get_allowed_version_range, wait_till, PhaseNames
+from connito.shared.cycle import (
+    get_allowed_version_range,
+    get_phase_from_api,
+    wait_till,
+    PhaseNames,
+    PhaseResponse,
+)
 from connito.shared.checkpoint_helper import (
     load_checkpoint,
     save_checkpoint,
@@ -122,6 +128,17 @@ def _train_perf_float(config: MinerConfig, name: str, default: float) -> float:
         return default
 
 
+def _training_state_log_cadence(config: MinerConfig) -> str:
+    perf = getattr(config, "train_perf", None)
+    if perf is None:
+        return "default"
+    v = getattr(perf, "training_state_log_cadence", "default")
+    s = str(v or "default").strip().lower()
+    if s in ("default", "every_inner_step", "checkpoint_interval"):
+        return s
+    return "default"
+
+
 def _sleep_post_distribute_recovery(config: MinerConfig) -> None:
     sec = _train_perf_float(config, "post_distribute_recovery_sleep_sec", 15.0)
     if sec > 0:
@@ -203,6 +220,10 @@ def save_miner_training_checkpoint(
         and getattr(config.ckpt, "validator_parity_precheck", True)
         and config.ckpt.checkpoint_path is not None
     ):
+        logger.info(
+            "validator parity precheck starting (loads full weights; often minutes on large MoE)",
+            checkpoint_dir=ckpt_path,
+        )
         try:
             ok, pre_reason = precheck_miner_checkpoint_validator_parity(
                 checkpoint_dir=Path(ckpt_path),
@@ -213,6 +234,8 @@ def save_miner_training_checkpoint(
         except Exception as pe:
             ok, pre_reason = False, f"precheck raised: {pe}"
             logger.error("validator parity precheck crashed", error=str(pe), exc_info=True)
+        if ok:
+            logger.info("validator parity precheck passed", checkpoint_dir=ckpt_path)
         if not ok:
             shutil.rmtree(ckpt_path, ignore_errors=True)
             if get_nested_attr(config, "ckpt.continue_on_parity_precheck_failure", True):
@@ -228,7 +251,14 @@ def save_miner_training_checkpoint(
         if ckpt_deleted:
             logger.info(f"Deleted old checkpoints: {ckpt_deleted}")
 
-    logger.info("reached barrier, waiting for complete checkpoint saving")
+    if save_ok:
+        logger.info(
+            "checkpoint pipeline finished; training loop continues",
+            inner_opt_step=inner_opt_step,
+            reason=reason,
+        )
+
+    logger.debug("checkpoint save path finished", save_ok=save_ok)
     return save_ok
 
 
@@ -578,6 +608,49 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
         get_nested_attr(config, "train.max_consecutive_non_finite_batches", 50)
     )
 
+    # Latest local validation (so status-interval logs can show val without re-running eval).
+    last_val_loss: float | None = None
+    last_val_aux_loss: float | None = None
+    last_val_inner_opt_step: int | None = None
+    last_batch_train_loss: float | None = None
+    last_batch_aux_loss: float | None = None
+    last_grad_norm: float | None = None
+    # Lowest val_loss within the current subnet cycle (owner API ``cycle_index``).
+    _val_min_cycle_index: int | None = None
+    val_loss_best_in_cycle: float | None = None
+    val_loss_best_in_cycle_inner_opt: int | None = None
+    _phase_cache_pr: PhaseResponse | None = None
+    _phase_cache_mono: float = 0.0
+    _status_metrics_cache_step: int | None = None
+    _status_metrics_cache: dict[str, Any] | None = None
+
+    def _include_expert_param_sum(inner_step: int) -> bool:
+        iv = _perf_interval(config, "status_expert_param_sum_interval", 1)
+        if iv <= 0:
+            return False
+        return (inner_step % iv) == 0
+
+    def _miner_status_metrics() -> dict[str, Any]:
+        nonlocal _status_metrics_cache_step, _status_metrics_cache
+        if _status_metrics_cache_step == inner_opt_step and _status_metrics_cache is not None:
+            return _status_metrics_cache
+        m = get_status(
+            config=config,
+            model=model,
+            step=step,
+            inner_opt_step=inner_opt_step,
+            training_time=training_time,
+            total_training_time=total_training_time,
+            inner_optimizer=inner_optimizer,
+            loss_batch=loss_batch,
+            aux_loss_batch=aux_loss_batch,
+            grad_norm=last_grad_norm,
+            include_expert_param_sum=_include_expert_param_sum(inner_opt_step),
+        )
+        _status_metrics_cache_step = inner_opt_step
+        _status_metrics_cache = m
+        return m
+
     inner_optimizer.zero_grad()
     try:
         start_inner_opt = current_model_meta.inner_opt if current_model_meta is not None else 0
@@ -677,6 +750,11 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                     _maybe_aggressive_memory_cleanup(device, config)
                     continue
                 consecutive_non_finite_batches = 0
+                last_batch_train_loss = float(outputs.loss.item())
+                if aux_raw is not None and torch.is_tensor(aux_raw) and aux_raw.numel() == 1:
+                    last_batch_aux_loss = float(aux_raw.item())
+                else:
+                    last_batch_aux_loss = None
                 if _should_log_at_inner_step(
                     inner_opt_step, _perf_interval(config, "inner_step_log_interval", 100)
                 ):
@@ -750,6 +828,8 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                     inner_scaler.update()
                     continue
 
+                last_grad_norm = grad_norm_value
+
                 scale_before = inner_scaler.get_scale() if inner_scaler.is_enabled() else None
                 scale_after = None
                 if inner_scaler.is_enabled():
@@ -763,14 +843,15 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                     step_skipped = False
 
                 if log_optimizer:
-                    logger.info(
-                        "GradScaler for optimizer step",
-                        grad_norm=grad_norm,
-                        grad_sum=sum_model_gradients(model),
-                        scale_before=scale_before,
-                        scale_after=scale_after,
-                        skipped=step_skipped,
-                    )
+                    log_grad: dict[str, Any] = {
+                        "grad_norm": grad_norm,
+                        "scale_before": scale_before,
+                        "scale_after": scale_after,
+                        "skipped": step_skipped,
+                    }
+                    if _train_perf_attr(config, "optimizer_log_include_grad_sum", False):
+                        log_grad["grad_sum"] = sum_model_gradients(model)
+                    logger.info("GradScaler for optimizer step", **log_grad)
 
                 if log_optimizer and inner_scaler.is_enabled():
                     logger.info("Scaler updated", scale_after=scale_after)
@@ -845,26 +926,64 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                             except OSError:
                                 pass
 
+            _cadence = _training_state_log_cadence(config)
+            _run_eval_metric = is_inner_optimizer_step and inner_opt_step % config.log.metric_interval == 0
+            _ck_iv = config.ckpt.checkpoint_interval
+            _run_eval_ckpt = (
+                is_inner_optimizer_step
+                and _cadence == "checkpoint_interval"
+                and _ck_iv is not None
+                and inner_opt_step % _ck_iv == 0
+                and (not _run_eval_metric)
+            )
+            should_run_eval = _run_eval_metric or _run_eval_ckpt
+
+            if (
+                is_inner_optimizer_step
+                and rank == 0
+                and not is_start_step
+                and _cadence != "default"
+            ):
+                _emit_training_state = _cadence == "every_inner_step" or (
+                    _cadence == "checkpoint_interval"
+                    and _ck_iv is not None
+                    and inner_opt_step % _ck_iv == 0
+                )
+                if _emit_training_state:
+                    train_lm_state = float((loss_batch - aux_loss_batch).item())
+                    logger.info(
+                        "training state",
+                        inner_opt_step=inner_opt_step,
+                        train_loss_window=train_lm_state,
+                        batch_loss=last_batch_train_loss,
+                        batch_aux_loss=last_batch_aux_loss,
+                        val_loss=last_val_loss,
+                        val_inner_opt_step=last_val_inner_opt_step,
+                        grad_norm=last_grad_norm,
+                    )
+
             # === Log metric (throttle: legacy stride vs status_log_interval) ===
             _legacy_status = max(round(config.local_par.global_opt_interval * 0.02), 1)
             _status_stride = max(_legacy_status, _perf_interval(config, "status_log_interval", 200))
             if is_inner_optimizer_step and inner_opt_step % _status_stride == 0:
                 logger.info("(2) Logging step", loss_batch=loss_batch, aux_loss_batch=aux_loss_batch)
-                metrics = get_status(
-                    config=config,
-                    model=model,
-                    step=step,
-                    inner_opt_step=inner_opt_step,
-                    training_time=training_time,
-                    total_training_time=total_training_time,
-                    inner_optimizer=inner_optimizer,
-                    loss_batch=loss_batch,
-                    aux_loss_batch=aux_loss_batch,
-                )
+                metrics = _miner_status_metrics()
+                if last_val_loss is not None:
+                    metrics = metrics | {
+                        "val_loss": last_val_loss,
+                        "val_aux_loss": last_val_aux_loss if last_val_aux_loss is not None else 0.0,
+                        "val_inner_opt_step": last_val_inner_opt_step,
+                    }
+                if _val_min_cycle_index is not None and val_loss_best_in_cycle is not None:
+                    metrics = metrics | {
+                        "subnet_cycle_index": _val_min_cycle_index,
+                        "val_loss_best_in_cycle": val_loss_best_in_cycle,
+                        "val_loss_best_in_cycle_inner_opt": val_loss_best_in_cycle_inner_opt,
+                    }
                 metric_logger.log(metrics, print_log=False)
 
             # === local validation and log metric ===
-            if is_inner_optimizer_step and inner_opt_step % config.log.metric_interval == 0:
+            if should_run_eval:
                 logger.info("(3) Local evaluation")
 
                 try:
@@ -878,6 +997,63 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                         rank=rank,
                         model_precision=precision,
                     )
+                    last_val_loss = float(val_metric["val_loss"])
+                    last_val_aux_loss = float(val_metric.get("val_aux_loss", 0.0))
+                    last_val_inner_opt_step = int(inner_opt_step)
+                    train_lm = float((loss_batch - aux_loss_batch).item())
+                    logger.info(
+                        "local validation complete",
+                        inner_opt_step=inner_opt_step,
+                        val_loss=last_val_loss,
+                        val_aux_loss=last_val_aux_loss,
+                        train_loss_window=train_lm,
+                    )
+
+                    pr_eval: PhaseResponse | None = None
+                    if _train_perf_attr(config, "track_val_loss_best_per_subnet_cycle", True):
+                        ttl = _train_perf_float(config, "owner_phase_poll_min_interval_sec", 0.0)
+                        if ttl <= 0.0:
+                            pr_eval = get_phase_from_api(config)
+                        else:
+                            now_m = time.monotonic()
+                            stale = _phase_cache_pr is None or (now_m - _phase_cache_mono) >= ttl
+                            if stale:
+                                fresh = get_phase_from_api(config)
+                                _phase_cache_mono = now_m
+                                if fresh is not None:
+                                    _phase_cache_pr = fresh
+                            pr_eval = _phase_cache_pr
+                    if pr_eval is not None:
+                        ci = int(pr_eval.cycle_index)
+                        if _val_min_cycle_index is None:
+                            _val_min_cycle_index = ci
+                            val_loss_best_in_cycle = last_val_loss
+                            val_loss_best_in_cycle_inner_opt = inner_opt_step
+                            logger.info(
+                                "subnet cycle val_loss tracking started",
+                                subnet_cycle_index=_val_min_cycle_index,
+                                val_loss_best_in_cycle=val_loss_best_in_cycle,
+                                at_inner_opt=val_loss_best_in_cycle_inner_opt,
+                            )
+                        elif ci != _val_min_cycle_index:
+                            logger.info(
+                                "subnet cycle val_loss minimum (finished cycle)",
+                                finished_cycle_index=_val_min_cycle_index,
+                                val_loss_min=val_loss_best_in_cycle,
+                                at_inner_opt=val_loss_best_in_cycle_inner_opt,
+                            )
+                            _val_min_cycle_index = ci
+                            val_loss_best_in_cycle = last_val_loss
+                            val_loss_best_in_cycle_inner_opt = inner_opt_step
+                        elif val_loss_best_in_cycle is None or last_val_loss < val_loss_best_in_cycle:
+                            val_loss_best_in_cycle = last_val_loss
+                            val_loss_best_in_cycle_inner_opt = inner_opt_step
+                            logger.info(
+                                "val_loss improved (best in subnet cycle)",
+                                subnet_cycle_index=_val_min_cycle_index,
+                                val_loss_best_in_cycle=val_loss_best_in_cycle,
+                                at_inner_opt=val_loss_best_in_cycle_inner_opt,
+                            )
 
                 except (FileNotFoundError, ConnectionError, TimeoutError, RuntimeError) as e:
                     error_msg = str(e).lower()
@@ -939,24 +1115,17 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                         break
                     raise
                 
-                metrics = (
-                    get_status(
-                        config=config,
-                        model=model,
-                        step=step,
-                        inner_opt_step=inner_opt_step,
-                        training_time=training_time,
-                        total_training_time=total_training_time,
-                        inner_optimizer=inner_optimizer,
-                        loss_batch=loss_batch,
-                        aux_loss_batch=aux_loss_batch,
-                    )
-                    | val_metric
-                )
+                metrics = _miner_status_metrics() | val_metric
+                if _val_min_cycle_index is not None and val_loss_best_in_cycle is not None:
+                    metrics = metrics | {
+                        "subnet_cycle_index": _val_min_cycle_index,
+                        "val_loss_best_in_cycle": val_loss_best_in_cycle,
+                        "val_loss_best_in_cycle_inner_opt": val_loss_best_in_cycle_inner_opt,
+                    }
 
                 metric_logger.log(metrics)
 
-                logger.info("reached barrier, waiting for partial validation and metric logging to complete")
+                logger.debug("metric_interval eval + CSV log finished", inner_opt_step=inner_opt_step)
                 # dist.barrier(device_ids=[rank])
 
             # === save checkpoint ===
@@ -1095,13 +1264,16 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                             current_model_meta=current_model_meta,
                         )
 
-            # === Clean up ===
+            # === Clean up (end of inner-opt / grad-accum window) ===
             if is_inner_optimizer_step:
-                logger.debug("(6) Clean up")
                 loss_batch = torch.tensor(0, dtype=torch.float32, device=device)
                 aux_loss_batch = torch.tensor(0, dtype=torch.float32, device=device)
                 _maybe_aggressive_memory_cleanup(device, config)
-                logger.info("Clean up completed")
+                logger.debug(
+                    "(6) clean up end of accum window",
+                    micro_step=step,
+                    inner_opt_step=inner_opt_step,
+                )
 
         logger.info("used up train dataloader, rebuilding for next epoch")
         dl_retries = max(1, int(_train_perf_attr(config, "train_dataloader_rebuild_retries", 5)))

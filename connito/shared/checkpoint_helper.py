@@ -531,52 +531,89 @@ def save_checkpoint(
 
 
 def load_optimizer(checkpoint_path, optimizer):
+    """Restore optimizer state from ``inner_optimizer*.pt`` / ``outer_optimizer*.pt``.
+
+    Miner checkpoints use PyTorch's native ``optimizer.state_dict()`` (no
+    ``param_names`` in ``param_groups``). Older / custom shards may include
+    ``param_names`` for name-aligned merges across files.
+    """
+
+    def _has_param_names(optimizer_state_dict: dict) -> bool:
+        return any(
+            isinstance(g, dict) and "param_names" in g for g in optimizer_state_dict.get("param_groups", [])
+        )
+
     def _get_name_to_id(optimizer_state_dict):
         param_name = [pid for g in optimizer_state_dict["param_groups"] for pid in g["param_names"]]
         param_id = [pid for g in optimizer_state_dict["param_groups"] for pid in g["params"]]
-        param_name_to_id = {name: pid for name, pid in zip(param_name, param_id, strict=False)}
-        return param_name_to_id
+        return {name: pid for name, pid in zip(param_name, param_id, strict=False)}
 
     def _get_name_to_param(optimizer_state_dict):
-        """
-        Build a mapping: parameter_name -> optimizer_state (for that param).
-        Works regardless of the optimizer’s internal param IDs.
-        """
         state = optimizer_state_dict["state"]
         name_to_id = _get_name_to_id(optimizer_state_dict)
-        name_to_state = {param_name: state[pid] for param_name, pid in name_to_id.items()}
-        return name_to_state
+        return {param_name: state[pid] for param_name, pid in name_to_id.items()}
 
     def _update_state_dict(optimizer_state_dict, name_to_param):
-        """
-        Build a *loadable* optimizer.state_dict() for `target_optimizer` such that:
-        - Params that belong to the requested experts get their merged state.
-        - All other params are left without state (the optimizer will re-init them).
-        """
-
         optimizer_state_dict["state"] = {}
-
         target_name_to_id = _get_name_to_id(optimizer_state_dict)
-
-        for pid, name in target_name_to_id.items():
-            st = name_to_param.get(name, None)
+        for name, pid in target_name_to_id.items():
+            st = name_to_param.get(name)
             if st is not None:
-                optimizer_state_dict["state"][pid] = deepcopy(st)  # avoid aliasing
-
+                optimizer_state_dict["state"][pid] = deepcopy(st)
         return optimizer_state_dict
 
-    full_name_to_param = {}
-    model_files = fsspec.open_files(checkpoint_path, mode="rb")
-
+    model_files = list(fsspec.open_files(checkpoint_path, mode="rb"))
     if len(model_files) == 0:
         return
 
+    chunks: list[dict] = []
     for f in model_files:
         with f as fh:
-            state_dict = torch.load(fh, map_location=torch.device("cpu"))
-            full_name_to_param = full_name_to_param | _get_name_to_param(state_dict["optimizer_state_dict"])
+            chunks.append(torch.load(fh, map_location=torch.device("cpu")))
 
-    optimizer.load_state_dict(_update_state_dict(optimizer.state_dict(), full_name_to_param))
+    first_od = chunks[0]["optimizer_state_dict"]
+    if not _has_param_names(first_od):
+        if len(chunks) == 1:
+            optimizer.load_state_dict(first_od)
+            return
+
+        merged_state: dict = {}
+        for ch in chunks:
+            merged_state.update(ch["optimizer_state_dict"]["state"])
+        merged_od = {"state": merged_state, "param_groups": first_od["param_groups"]}
+        optimizer.load_state_dict(merged_od)
+        logger.warning(
+            "load_optimizer: merged multiple shards without param_names",
+            num_files=len(chunks),
+        )
+        return
+
+    full_name_to_param: dict = {}
+    for ch in chunks:
+        full_name_to_param |= _get_name_to_param(ch["optimizer_state_dict"])
+
+    work = deepcopy(optimizer.state_dict())
+    if not _has_param_names(work):
+        flat_names = [n for g in first_od["param_groups"] for n in g["param_names"]]
+        off = 0
+        new_groups: list[dict] = []
+        for g in work["param_groups"]:
+            n = len(g["params"])
+            new_g = {k: v for k, v in g.items()}
+            new_g["param_names"] = flat_names[off : off + n]
+            new_groups.append(new_g)
+            off += n
+        if off != len(flat_names):
+            logger.error(
+                "load_optimizer: param_names length mismatch vs live optimizer; loading first shard only",
+                checkpoint_param_names=len(flat_names),
+                live_param_slots=off,
+            )
+            optimizer.load_state_dict(first_od)
+            return
+        work["param_groups"] = new_groups
+
+    optimizer.load_state_dict(_update_state_dict(work, full_name_to_param))
 
 
 def compile_full_state_dict_from_path(checkpoint_path, expert_groups: list[int | str] | None = None):

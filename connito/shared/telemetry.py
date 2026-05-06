@@ -91,6 +91,7 @@ VALIDATOR_BG_WORKER_PAUSED = Gauge(
 
 # Miner (Gauges)
 MINER_TRAINING_LOSS = Gauge("miner_training_loss", "Local model training loss", ["expert_group"])
+MINER_VAL_LOSS = Gauge("miner_local_val_loss", "Local validation loss after evaluate_model", ["expert_group"])
 MINER_GRAD_NORM = Gauge("miner_gradient_norm", "Gradient norm per step")
 MINER_LEARNING_RATE = Gauge("miner_learning_rate", "Current learning rate")
 MINER_LOCAL_STEP_RATE = Gauge("miner_local_step_rate", "Rate of completed iterations (steps/sec)")

@@ -289,6 +289,11 @@ class MinerTrainPerfCfg(BaseConfig):
 
     Interval fields use inner-optimizer step counters. ``0`` means \"never\" for
     logging-style intervals. ``checkpoint_poll_interval`` is clamped to at least 1.
+
+    **Steps/sec:** keep ``training_state_log_cadence`` at ``default`` or ``checkpoint_interval``,
+    run local eval only as often as you need (``log.metric_interval`` and ``local_eval_max_batches``),
+    enable ``torch_compile`` when stable, and use ``pin_memory`` / sufficient dataloader workers
+    (data config) so the GPU is not starved.
     """
 
     autograd_detect_anomaly: bool = False
@@ -304,6 +309,22 @@ class MinerTrainPerfCfg(BaseConfig):
     local_eval_max_batches: int = 32
     # ``get_status`` / light metric logs: at least this many inner steps between runs.
     status_log_interval: int = 200
+    # Expert ``param_sum`` in ``get_status`` scans parameters; ``0`` omits it (faster logs).
+    # ``N>=1`` includes it when ``inner_opt_step % N == 0`` (``1`` = every status call).
+    status_expert_param_sum_interval: int = 1
+    # Owner HTTP for subnet ``cycle_index`` (val_loss best-per-cycle). Disable to save I/O.
+    track_val_loss_best_per_subnet_cycle: bool = True
+    # Minimum seconds between owner ``get_phase`` polls when cycle tracking is enabled.
+    # ``0`` polls on every validation (default). ``>0`` reuses the last successful response
+    # between polls (slightly stale cycle boundaries; less HTTP in tight eval loops).
+    owner_phase_poll_min_interval_sec: float = Field(default=0.0, ge=0.0)
+    # When optimizer debug logging is on, summing all |grad| is expensive; off by default.
+    optimizer_log_include_grad_sum: bool = False
+    # Concise ``training state`` log (train window loss, last batch loss, last ``val_loss``).
+    # ``every_inner_step``: rank-0 INFO each inner step (eval still uses ``log.metric_interval`` only).
+    # ``checkpoint_interval``: rank-0 INFO on ``ckpt.checkpoint_interval``; eval also runs those
+    # inner steps when it would not already run via ``metric_interval``.
+    training_state_log_cadence: Literal["default", "every_inner_step", "checkpoint_interval"] = "default"
     # Experimental: ``torch.compile`` (MoE-safe defaults: dynamic=True). Disable on failure.
     torch_compile: bool = False
     torch_compile_mode: str = "default"

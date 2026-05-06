@@ -205,7 +205,10 @@ def commit_status(
     if not success:
         logger.warning("Failed to commit status to chain", status=data_dict)
     else:
-        logger.info("Committed status to chain", block = subtensor.block, status=data_dict)
+        # Do not call ``subtensor.block`` here: ``set_commitment`` may still hold
+        # the WS; another ``recv`` races other threads sharing the same Subtensor
+        # (miner_io download + commit workers).
+        logger.info("Committed status to chain", status=data_dict)
 
     return data_dict
 

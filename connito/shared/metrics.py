@@ -13,6 +13,7 @@ from connito.shared.config import MinerConfig, ValidatorConfig
 
 from connito.shared.telemetry import (
     MINER_TRAINING_LOSS,
+    MINER_VAL_LOSS,
     MINER_LEARNING_RATE,
     MINER_LOCAL_STEP_RATE,
     MINER_GRAD_NORM,
@@ -115,13 +116,26 @@ class MetricLogger:
         flat = self._flatten_metrics(metrics)
 
         if print_log:
-            logger.info("Metric log: %s", {k: round(v, 4) if isinstance(v, float) else v for k, v in flat.items()})
+            # ``lr`` is often 1e-5 scale; ``round(..., 4)`` would print 0.0 and mislead operators.
+            _high_precision_keys = frozenset({"lr", "outer_lr"})
+
+            def _fmt_for_console(k: str, v: Any) -> Any:
+                if isinstance(v, float):
+                    if k in _high_precision_keys:
+                        return round(v, 12)
+                    return round(v, 4)
+                return v
+
+            logger.info("Metric log: %s", {k: _fmt_for_console(k, v) for k, v in flat.items()})
 
         # Prometheus telemetry updates
         try:
             if "loss" in flat and isinstance(flat["loss"], (int, float)):
                 group_name = str(flat.get("expert_group_name", "unknown_group"))
                 MINER_TRAINING_LOSS.labels(expert_group=group_name).set(flat["loss"])
+            if "val_loss" in flat and isinstance(flat["val_loss"], (int, float)):
+                group_name = str(flat.get("expert_group_name", "unknown_group"))
+                MINER_VAL_LOSS.labels(expert_group=group_name).set(flat["val_loss"])
             if "eval_loss" in flat and isinstance(flat["eval_loss"], (int, float)):
                 group_name = str(flat.get("expert_group_name", "unknown_group"))
                 VALIDATOR_EVAL_LOSS.labels(expert_group=group_name).set(flat["eval_loss"])

@@ -109,10 +109,15 @@ class ModelCheckpoint(BaseModel):
         if self_global_ver != other_global_ver:
             return self_global_ver < other_global_ver
 
-        # Then compare by inner_opt
-        self_inner_opt = self.inner_opt if isinstance(self.inner_opt, int) else -1
-        other_inner_opt = other_inner_opt if isinstance(other_inner_opt, int) else -1
-        return self_inner_opt < other_inner_opt
+        # Same ``global_ver``: compare by ``inner_opt`` only when both sides have an integer step.
+        # Chain / validator checkpoints often omit ``inner_opt`` (None). Mapping None to -1 made any
+        # miner save (inner_opt >= 0) appear *newer* than the base validator ckpt and triggered a
+        # reload right after interval saves — stalling training logs and re-running ``setup_training``.
+        self_inner = self.inner_opt if isinstance(self.inner_opt, int) else None
+        other_inner = other_inner_opt if isinstance(other_inner_opt, int) else None
+        if self_inner is None or other_inner is None:
+            return False
+        return self_inner < other_inner
 
     def _extra(self, key: str, default: Any | None = None) -> Any | None:
         if self.model_extra and key in self.model_extra:

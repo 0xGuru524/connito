@@ -11,6 +11,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Hugging Face tqdm writes to the same stream as structlog; multi-GB shards look
+# "stuck" at ~100% for a long time and drown real miner_io messages. Override with
+# HF_HUB_DISABLE_PROGRESS_BARS=0 if you want a TTY progress bar.
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 import bittensor
 
@@ -211,6 +215,15 @@ def scheduler_service(
                         phase_response=phase_response,
                     )
                 )
+
+            # One (download, commit) pair per miner-commit window: without this, the
+            # main thread immediately re-loops while still in MinerCommit1, floods
+            # queues + cycle API (429), and overlaps chain RPCs with workers.
+            wait_till(
+                config,
+                PhaseNames.miner_commit_2,
+                poll_fallback_block=poll_fallback_block,
+            )
         except Exception as e:
             logger.error(
                 "scheduler_service: transient error; backing off and retrying",
@@ -514,6 +527,12 @@ def commit_worker(
 def run_system(config, wallet, expert_manager, current_model_version: int = 0, current_model_hash: str = "xxx", subtensor=None):
     if subtensor is None:
         subtensor = bittensor.Subtensor(config.chain.network)
+    # Bittensor's sync Substrate client is not thread-safe across one Subtensor:
+    # parallel ``recv`` causes ConcurrencyError. Download and commit run in
+    # parallel threads — dedicate a second connection to commits. Scheduler
+    # uses HTTP only (get_phase / wait_till).
+    subtensor_download = subtensor
+    subtensor_commit = bittensor.Subtensor(config.chain.network)
 
     download_queue = Queue()
     commit_queue = Queue()
@@ -522,12 +541,21 @@ def run_system(config, wallet, expert_manager, current_model_version: int = 0, c
     # Non-daemon threads so they can be joined cleanly on shutdown.
     download_thread = Thread(
         target=download_worker,
-        args=(config, wallet, expert_manager, download_queue, current_model_version, current_model_hash, shared_state, subtensor),
+        args=(
+            config,
+            wallet,
+            expert_manager,
+            download_queue,
+            current_model_version,
+            current_model_hash,
+            shared_state,
+            subtensor_download,
+        ),
         daemon=False,
     )
     commit_thread = Thread(
         target=commit_worker,
-        args=(config, commit_queue, wallet, shared_state, expert_manager, subtensor),
+        args=(config, commit_queue, wallet, shared_state, expert_manager, subtensor_commit),
         daemon=False,
     )
 

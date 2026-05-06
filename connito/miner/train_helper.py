@@ -1,5 +1,6 @@
 import gc
 import logging
+import math
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -135,6 +136,9 @@ def get_status(
     global_opt_step: int | None = None,
     loss_batch: torch.Tensor | None | Any = None,
     aux_loss_batch: torch.Tensor | None | Any = None,
+    *,
+    grad_norm: float | None = None,
+    include_expert_param_sum: bool = True,
 ) -> dict[str, Any]:
     """
     Build a dictionary of training metrics for monitoring and logging.
@@ -150,24 +154,42 @@ def get_status(
         total_samples = inner_opt_step * total_batch_size
         total_tokens = total_samples * config.task.exp.data.sequence_length
 
-    _, expert_sum = get_weight_sum(model, shared=False)
-    if not torch.isfinite(expert_sum):
-        logger.warning("Non-finite expert parameter sum detected in get_status; substituting 0.0", step=step)
-        expert_sum = torch.tensor(0.0, dtype=torch.float32, device=expert_sum.device)
+    expert_sum_value: float | None = None
+    if include_expert_param_sum:
+        _, expert_sum = get_weight_sum(model, shared=False)
+        if not torch.isfinite(expert_sum):
+            logger.warning("Non-finite expert parameter sum detected in get_status; substituting 0.0", step=step)
+            expert_sum = torch.tensor(0.0, dtype=torch.float32, device=expert_sum.device)
 
-    expert_sum_value = float(expert_sum.detach().cpu().item())
+        expert_sum_value = float(expert_sum.detach().cpu().item())
 
-    # Extract current learning rate (assume one param group or take first)
+    def _param_group_lr(g: dict) -> float:
+        lr = g.get("lr", 0.0)
+        if torch.is_tensor(lr):
+            return float(lr.detach().cpu().item())
+        return float(lr)
+
+    # Prefer the first param group that actually contains trainable params; else
+    # the first group's lr (legacy). Never use ``iter(group["lr"])`` — for a
+    # float lr that iterates digits and ``next()`` becomes 0.
+    lr_report: float | None = None
+    if inner_optimizer is not None and inner_optimizer.param_groups:
+        for g in inner_optimizer.param_groups:
+            params = g.get("params") or []
+            if any(getattr(p, "requires_grad", False) for p in params):
+                lr_report = _param_group_lr(g)
+                break
+        if lr_report is None:
+            lr_report = _param_group_lr(inner_optimizer.param_groups[0])
 
     metrics: dict[str, Any] = {
         "step": step,
         "inner_opt_step": inner_opt_step,
         "global_opt_step": global_opt_step,
-        "lr": (
-            next(iter(group["lr"] for group in inner_optimizer.param_groups)) if inner_optimizer is not None else None
-        ),
-        "param_sum": expert_sum_value,
+        "lr": lr_report,
     }
+    if expert_sum_value is not None:
+        metrics["param_sum"] = expert_sum_value
 
     if inner_opt_step is not None:
         metrics = metrics | {
@@ -206,16 +228,10 @@ def get_status(
     if hasattr(config, "local_par") and hasattr(config.local_par, "gradient_accumulation_steps"):
         metrics["gradient_accumulation_steps"] = config.local_par.gradient_accumulation_steps
         
-    # Attempt to calculate simple grad norm on the fly safely 
-    try:
-        total_norm = 0.0
-        for p in model.parameters():
-            if p.grad is not None:
-                param_norm = p.grad.detach().data.norm(2)
-                total_norm += param_norm.item() ** 2
-        metrics["grad_norm"] = total_norm ** 0.5
-    except Exception as e:
-        pass
-        
+    # Gradients are cleared by ``optimizer.zero_grad()`` before metrics are
+    # logged; pass ``grad_norm=`` from the training step (post-clip).
+    if grad_norm is not None and math.isfinite(float(grad_norm)):
+        metrics["grad_norm"] = float(grad_norm)
+
     return metrics
 
